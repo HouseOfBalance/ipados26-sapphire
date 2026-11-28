@@ -1,0 +1,495 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 854be90..854622c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -123,7 +123,12 @@ enum {
+ 	kSweetFBGetBlock                = 79,
+ };
+ 
+-#define SWEET_FB_SWAP_REC_SIZE          0x46c
++#define SWEET_FB_SWAP_REC_SIZE          0x560
++#define SWEET_FB_SWAP_OFF_ID            0x98
++#define SWEET_FB_SWAP_OFF_SURF          0x9c
++#define SWEET_FB_SWAP_OFF_RECTA         0xac
++#define SWEET_FB_SWAP_OFF_RECTB         0x10c
++#define SWEET_FB_SWAP_OFF_MASK          0x14c
+ #define SWEET_FB_LAYERS                 4
+ #define SWEET_FB_FADE_STEPS             30      /* ~0.5 s at 60 Hz */
+ #define SWEET_FB_MAX_NITS               500     /* IOMFBBrightnessLevel at panel DBV 0x7ff */
+@@ -388,7 +393,7 @@ class IOMobileFramebufferUserClient : public IOUserClient {
+ public:
+ 	AppleCLCD          *fFB;
+ 	task_t              fTask;
+-	mach_port_t         fPort;
++	mach_port_t         fPort[SWEET_FB_NOTIFY_TYPES];
+ 	io_user_reference_t fFunc[SWEET_FB_NOTIFY_TYPES];
+ 	io_user_reference_t fRefcon[SWEET_FB_NOTIFY_TYPES];
+ 
+@@ -995,9 +1000,9 @@ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	SweetSurface *held[4] = {};
+-	uint32_t mask = get32(rec, 0x104);
++	uint32_t mask = get32(rec, SWEET_FB_SWAP_OFF_MASK);
+ 	for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS; i++) {
+-		uint32_t sid = get32(rec, 0x54 + 4 * i);
++		uint32_t sid = get32(rec, SWEET_FB_SWAP_OFF_SURF + 4 * i);
+ 		if ((mask & (1u << i)) && sid != 0 && (held[i] = sweet_surface_copy(sid)) != NULL) {
+ 			sweet_hold(held[i], true);
+ 		}
+@@ -1565,9 +1570,9 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 	if (fVig0 == NULL) {
+ 		return false;
+ 	}
+-	uint32_t mask = get32(rec, 0x104), layer = 32, n = 0;
++	uint32_t mask = get32(rec, SWEET_FB_SWAP_OFF_MASK), layer = 32, n = 0;
+ 	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+-		if ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) {
++		if ((mask & (1u << i)) && get32(rec, SWEET_FB_SWAP_OFF_SURF + 4 * i) != 0) {
+ 			layer = i;
+ 			n++;
+ 		}
+@@ -1575,7 +1580,7 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 	if (n != 1) {
+ 		return false;
+ 	}
+-	SweetSurface *s = sweet_surface_copy(get32(rec, 0x54 + 4 * layer));
++	SweetSurface *s = sweet_surface_copy(get32(rec, SWEET_FB_SWAP_OFF_SURF + 4 * layer));
+ 	if (s == NULL) {
+ 		return false;
+ 	}
+@@ -1696,7 +1701,7 @@ sweet_fb_blend_row(uint32_t *dst, const uint32_t *src, uint32_t count)
+ bool
+ AppleCLCD::present(const uint8_t *rec)
+ {
+-	uint32_t mask = get32(rec, 0x104);
++	uint32_t mask = get32(rec, SWEET_FB_SWAP_OFF_MASK);
+ 	static int console_only = -1;
+ 
+ 	/* boot-arg sweetfb_console=1: debugging, the panel keeps showing the kernel console */
+@@ -1731,7 +1736,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 	 */
+ 	uint32_t nlayers = 0;
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+-		if ((mask & (1u << layer)) && get32(rec, 0x54 + 4 * layer) != 0) {
++		if ((mask & (1u << layer)) && get32(rec, SWEET_FB_SWAP_OFF_SURF + 4 * layer) != 0) {
+ 			nlayers++;
+ 		}
+ 	}
+@@ -1774,9 +1779,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ 
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+-		uint32_t id = get32(rec, 0x54 + 4 * layer);
+-		const uint8_t *a = rec + 0x64 + 16 * layer;
+-		const uint8_t *b = rec + 0xc4 + 16 * layer;
++		uint32_t id = get32(rec, SWEET_FB_SWAP_OFF_SURF + 4 * layer);
++		const uint8_t *a = rec + SWEET_FB_SWAP_OFF_RECTA + 16 * layer;
++		const uint8_t *b = rec + SWEET_FB_SWAP_OFF_RECTB + 16 * layer;
+ 		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
+ 		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
+ 		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
+@@ -1788,7 +1793,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (sweet_fb_swaps_logged < 16) {
+ 			sweet_fb_swaps_logged++;
+ 			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
+-			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
++			    get32(rec, SWEET_FB_SWAP_OFF_ID), layer, id, s ? s->width : 0, s ? s->height : 0,
+ 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+@@ -2036,6 +2041,7 @@ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID,
+ 		return false;
+ 	}
+ 	fTask = owningTask;
++	bzero(fPort, sizeof(fPort));
+ 	return true;
+ }
+ 
+@@ -2054,13 +2060,16 @@ IOReturn
+ IOMobileFramebufferUserClient::clientClose(void)
+ {
+ 	if (fFB != NULL) {
++		mach_port_t old[SWEET_FB_NOTIFY_TYPES];
+ 		fFB->removeClient(this);
+ 		IOLockLock(fFB->fLock);
+-		mach_port_t old = fPort;
+-		fPort = MACH_PORT_NULL;
++		memcpy(old, fPort, sizeof(old));
++		bzero(fPort, sizeof(fPort));
+ 		IOLockUnlock(fFB->fLock);
+-		if (old != MACH_PORT_NULL) {
+-			releaseNotificationPort(old);
++		for (uint32_t i = 0; i < SWEET_FB_NOTIFY_TYPES; i++) {
++			if (old[i] != MACH_PORT_NULL) {
++				releaseNotificationPort(old[i]);
++			}
+ 		}
+ 	}
+ 	terminate();
+@@ -2068,13 +2077,19 @@ IOMobileFramebufferUserClient::clientClose(void)
+ }
+ 
+ IOReturn
+-IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, __unused UInt32 type,
++IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
+     __unused io_user_reference_t refCon)
+ {
+-	mach_port_t old;
++	mach_port_t old = MACH_PORT_NULL;
++	if (fFB == NULL || type >= SWEET_FB_NOTIFY_TYPES) {
++		if (port != MACH_PORT_NULL) {
++			releaseNotificationPort(port);
++		}
++		return kIOReturnSuccess;
++	}
+ 	IOLockLock(fFB->fLock);
+-	old = fPort;
+-	fPort = port;
++	old = fPort[type];
++	fPort[type] = port;
+ 	IOLockUnlock(fFB->fLock);
+ 	if (old != MACH_PORT_NULL) {
+ 		releaseNotificationPort(old);
+@@ -2088,11 +2103,11 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
+ {
+ 	OSAsyncReference64 ref;
+ 
+-	if (type >= SWEET_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort == MACH_PORT_NULL) {
++	if (type >= SWEET_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort[type] == MACH_PORT_NULL) {
+ 		return;
+ 	}
+ 	bzero(ref, sizeof(ref));
+-	setAsyncReference64(ref, fPort, (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
++	setAsyncReference64(ref, fPort[type], (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
+ 	sendAsyncResult64WithOptions(ref, kIOReturnSuccess, (io_user_reference_t *)values, count,
+ 	    kIOUserNotifyOptionCanDrop);
+ }
+@@ -2122,12 +2137,19 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		break;
+ 	case kSweetFBSwapEnd: {
+ 		uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
+-		if (args->structureInputDescriptor != NULL ||
++		if (args->structureInputDescriptor != NULL) {
++			if (args->structureInputDescriptor->getLength() < SWEET_FB_SWAP_REC_SIZE) {
++				ret = kIOReturnBadArgument;
++				break;
++			}
++			args->structureInputDescriptor->readBytes(0, rec, sizeof(rec));
++		} else if (args->structureInput == NULL ||
+ 		    args->structureInputSize < SWEET_FB_SWAP_REC_SIZE) {
+ 			ret = kIOReturnBadArgument;
+ 			break;
++		} else {
++			memcpy(rec, args->structureInput, sizeof(rec));
+ 		}
+-		memcpy(rec, args->structureInput, sizeof(rec));
+ 		fFB->swap(rec);
+ 		break;
+ 	}
+@@ -2145,6 +2167,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBGetDotPitch:
++	case 90:
+ 		out[0] = SWEET_FB_DOT_PITCH;
+ 		outCount = 1;
+ 		break;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index a64e2e5..d455214 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -40,6 +40,7 @@
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSBoolean.h>
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
+@@ -70,9 +71,11 @@ enum {
+ 	kSweetSurfaceTrapUnlock         = 3,
+ 	kSweetSurfaceTrapRelease        = 4,
+ 	kSweetSurfaceTrapReleaseFailed  = 5,
++	kSweetSurfaceTrapRemoveCVValues = 8,
++	kSweetSurfaceTrapRemoveBulk     = 9,
+ };
+ 
+-#define SWEET_SURFACE_RESULT_SIZE       0xa68
++#define SWEET_SURFACE_RESULT_SIZE       0xc68
+ #define SWEET_SURFACE_MAX_ID            4096
+ #define SWEET_SURFACE_MAX_DIM           16384
+ 
+@@ -95,10 +98,12 @@ enum {
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+ #define SWEET_SURFACE_STATE_ACCEL       0x8     /* u16 accelerator id, u16 sub id */
+ #define SWEET_SURFACE_STATE_VSEED       0x20    /* u32 values seed */
+-#define SWEET_SURFACE_STATE_YCBCR       0x24    /* u32 */
+ #define SWEET_SURFACE_STATE_VSIZE       0x28    /* u32 room the values need when fetched, 0: none */
+-#define SWEET_SURFACE_STATE_BULK        0x30    /* 0x70 bytes of bulk attachments */
+-#define SWEET_SURFACE_BULK_SIZE         0x70
++#define SWEET_SURFACE_STATE_CAST        0x2c    /* u8 AllowsPixelSizeCasting */
++#define SWEET_SURFACE_STATE_DISPLAY     0x2d    /* u8 IsDisplayable */
++#define SWEET_SURFACE_STATE_BULK        0x30    /* 0x84 bytes of bulk attachments */
++#define SWEET_SURFACE_STATE_YCBCR       0x6a    /* u8 YCbCrMatrix (+0x3a in bulk) */
++#define SWEET_SURFACE_BULK_SIZE         0x84
+ #define kIOSurfaceLockReadOnly          0x1
+ 
+ static IOLock       *sweet_surface_lock;
+@@ -328,7 +333,10 @@ sweet_surface_alloc(void)
+ 		s->release();
+ 		return NULL;
+ 	}
+-	bzero(s->state->getBytesNoCopy(), SWEET_UPAGE);
++	uint8_t *st = (uint8_t *)s->state->getBytesNoCopy();
++	bzero(st, SWEET_UPAGE);
++	st[SWEET_SURFACE_STATE_CAST] = 1;
++	st[SWEET_SURFACE_STATE_DISPLAY] = 1;
+ 	return s;
+ }
+ 
+@@ -465,6 +473,9 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 		return kIOReturnNoMemory;
+ 	}
+ 	s->allocSize = (uint32_t)alloc;
++	if (props->getObject("IOSurfaceAllowPixelSizeCasting") == kOSBooleanFalse) {
++		((uint8_t *)s->state->getBytesNoCopy())[SWEET_SURFACE_STATE_CAST] = 0;
++	}
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -553,6 +564,8 @@ public:
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+ 	IOReturn trapDetach(void *id, void *, void *, void *, void *, void *);
++	IOReturn trapRemoveCVValues(void *id, void *seedOut, void *, void *, void *, void *);
++	IOReturn trapRemoveBulk(void *id, void *maskArg, void *, void *, void *, void *);
+ };
+ 
+ OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
+@@ -696,7 +709,7 @@ put64(uint8_t *p, uint32_t off, uint64_t v)
+ 	memcpy(p + off, &v, 8);
+ }
+ 
+-/* IOSurface.framework's lock result (copied to IOSurfaceClient + 0x68). */
++/* IOSurface.framework (iPadOS 26.1) lock result: 0xc68 bytes copied to IOSurfaceClient + 0x70. */
+ static void
+ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ {
+@@ -705,32 +718,32 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ 	put64(out, 0x08, ref->state->getAddress());
+ 	put64(out, 0x10, ref->state->getAddress() + SWEET_SURFACE_TIMESTAMPS);
+ 	put32(out, 0x18, s->id);
+-	put32(out, 0x1c, s->allocSize);
+-	put32(out, 0x20, s->width);
+-	put32(out, 0x24, s->height);
+-	put32(out, 0x28, s->bytesPerRow);
+-	put32(out, 0x2c, s->offset);
+-	put32(out, 0x30, s->pixelFormat);
+-	put32(out, 0x34, s->allocSize);
+-	put32(out, 0x38, s->planeCount);
+-	memcpy(out + 0x40, &s->bytesPerElement, 2);
+-	out[0x42] = s->elementWidth;
+-	out[0x43] = s->elementHeight;
+-	put32(out, 0x44, s->cacheMode);
+-	put32(out, 0x50, s->parentID);
+-	put32(out, 0x54, 1);
++	put64(out, 0x20, s->allocSize);
++	put64(out, 0x28, s->width);
++	put64(out, 0x30, s->height);
++	put64(out, 0x38, s->bytesPerRow);
++	put64(out, 0x40, s->offset);
++	put32(out, 0x48, s->pixelFormat);
++	put64(out, 0x50, s->allocSize);
++	put32(out, 0x58, s->planeCount);
++	memcpy(out + 0x60, &s->bytesPerElement, 2);
++	out[0x62] = s->elementWidth;
++	out[0x63] = s->elementHeight;
++	put32(out, 0x64, s->cacheMode);
++	put32(out, 0x70, s->parentID);
++	put32(out, 0x74, 1);
+ 	for (uint32_t i = 0; i < s->planeCount; i++) {
+-		uint8_t *p = out + 0x68 + i * 0x80;
++		uint8_t *p = out + 0x88 + i * 0x98;
+ 		const struct sweet_surface_plane *pl = &s->planes[i];
+-		put32(p, 0x00, pl->width);
+-		put32(p, 0x04, pl->height);
+-		put32(p, 0x08, pl->bytesPerRow);
+-		put32(p, 0x10, pl->bytesPerRow);   /* 0318: where IOSurfaceGetBytesPerRowOfPlane reads it (width + 0x10) */
+-		put32(p, 0x0c, pl->offset);
+-		put32(p, 0x14, pl->size);
+-		memcpy(p + 0x18, &pl->bytesPerElement, 2);
+-		p[0x1a] = pl->elementWidth;
+-		p[0x1b] = pl->elementHeight;
++		put64(p, 0x00, pl->width);
++		put64(p, 0x08, pl->height);
++		put64(p, 0x10, pl->bytesPerRow);
++		put64(p, 0x18, pl->offset);
++		put64(p, 0x20, pl->bytesPerRow);
++		put64(p, 0x28, pl->size);
++		memcpy(p + 0x30, &pl->bytesPerElement, 2);
++		p[0x32] = pl->elementWidth;
++		p[0x33] = pl->elementHeight;
+ 	}
+ }
+ 
+@@ -1130,20 +1143,20 @@ IOSurfaceRootUserClient::valueCall(uint32_t selector, IOExternalMethodArguments
+ 	return ret;
+ }
+ 
++static const uint8_t sweet_bulk_fields[21][2] = {
++	{ 0x00, 0x20 }, { 0x20, 0x30 }, { 0x30, 0x38 }, { 0x38, 0x39 }, { 0x39, 0x3a }, { 0x3a, 0x3b }, { 0x3b, 0x3c },
++	{ 0x3c, 0x3d }, { 0x3d, 0x3e }, { 0x3e, 0x3f }, { 0x3f, 0x40 }, { 0x40, 0x58 }, { 0x58, 0x5c }, { 0x5c, 0x64 },
++	{ 0x64, 0x65 }, { 0x68, 0x70 }, { 0x70, 0x74 }, { 0x65, 0x66 }, { 0x66, 0x67 }, { 0x74, 0x80 }, { 0x80, 0x82 },
++};
++
+ /*
+- * Bulk attachments (colour space, transfer function, ...): 0x70 bytes, then at
+- * +0x70 their size, +0x78 a mask of the fields that changed, +0x80 the surface
+- * id. The fields, by their bit, are these byte ranges of the 0x70.
++ * Bulk attachments (iPadOS 26.1): 0x84 bytes, then at +0x88 size, +0x90 dirty
++ * mask (21 fields), +0x98 surface id (0xa0 struct; fallback to 0x84 iOS 16 layout).
+  */
+ IOReturn
+ IOSurfaceRootUserClient::bulkAttachments(IOExternalMethodArguments *args)
+ {
+-	static const uint8_t field[15][2] = {
+-		{ 0x00, 0x20 }, { 0x20, 0x30 }, { 0x30, 0x38 }, { 0x38, 0x39 }, { 0x39, 0x3a }, { 0x3a, 0x3b }, { 0x3b, 0x3c },
+-		{ 0x3c, 0x3d }, { 0x3d, 0x3e }, { 0x3e, 0x3f }, { 0x3f, 0x40 }, { 0x40, 0x58 }, { 0x58, 0x5c }, { 0x5c, 0x64 },
+-		{ 0x64, 0x65 },
+-	};
+-	uint32_t len = 0, id;
++	uint32_t len = 0, id, nfields = 21;
+ 	uint64_t size, mask;
+ 	uint8_t *in = sweet_struct_in(args, &len);
+ 	SweetSurface *s;
+@@ -1154,18 +1167,26 @@ IOSurfaceRootUserClient::bulkAttachments(IOExternalMethodArguments *args)
+ 		}
+ 		return kIOReturnBadArgument;
+ 	}
+-	memcpy(&size, in + 0x70, 8);
+-	memcpy(&mask, in + 0x78, 8);
+-	memcpy(&id, in + 0x80, 4);
++	if (len >= 0x9c) {
++		memcpy(&size, in + 0x88, 8);
++		memcpy(&mask, in + 0x90, 8);
++		memcpy(&id, in + 0x98, 4);
++	} else {
++		memcpy(&size, in + 0x70, 8);
++		memcpy(&mask, in + 0x78, 8);
++		memcpy(&id, in + 0x80, 4);
++		nfields = 15;
++	}
+ 	if (size > SWEET_SURFACE_BULK_SIZE || (s = sweet_surface_copy(id)) == NULL) {
+ 		IOFreeData(in, len);
+ 		return size > SWEET_SURFACE_BULK_SIZE ? kIOReturnBadArgument : kIOReturnNotFound;
+ 	}
+ 	uint8_t *bulk = (uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_BULK;
+ 	IOLockLock(sweet_surface_lock);
+-	for (unsigned i = 0; i < 15; i++) {
+-		if ((mask & (1ull << i)) && field[i][1] <= size) {
+-			memcpy(bulk + field[i][0], in + field[i][0], field[i][1] - field[i][0]);
++	for (unsigned i = 0; i < nfields; i++) {
++		if ((mask & (1ull << i)) && sweet_bulk_fields[i][1] <= size) {
++			memcpy(bulk + sweet_bulk_fields[i][0], in + sweet_bulk_fields[i][0],
++			    sweet_bulk_fields[i][1] - sweet_bulk_fields[i][0]);
+ 		}
+ 	}
+ 	IOLockUnlock(sweet_surface_lock);
+@@ -1267,12 +1288,15 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 
+ 	switch (selector) {
+ 	case kSweetSurfaceLimits: {
+-		uint8_t limits[0x18] = { 0 };
++		uint8_t limits[0x28] = { 0 };
++		uint32_t asked = args->structureOutputDescriptor != NULL ?
++		    (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
++		uint32_t out_len = asked >= 0x28 ? 0x28 : 0x18;
+ 		put32(limits, 0x0, SWEET_SURFACE_ROW_ALIGN - 1);
+ 		put32(limits, 0x4, SWEET_SURFACE_ROW_ALIGN - 1);
+-		limits[0x16] = 1;
++		limits[out_len == 0x28 ? 0x22 : 0x16] = 1;
+ 		sweet_surf_log_once("sel", selector);
+-		return sweet_struct_out(args, limits, sizeof(limits));
++		return sweet_struct_out(args, limits, out_len);
+ 	}
+ 	case kSweetSurfaceCreate:
+ 		return create(args);
+@@ -1320,7 +1344,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 			uint16_t accel[2] = { (uint16_t)args->scalarInput[1], (uint16_t)args->scalarInput[2] };
+ 			memcpy((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_ACCEL, accel, sizeof(accel));
+ 		} else if (selector == kSweetSurfaceSetYCbCrMatrix) {
+-			*sweet_state32(s, SWEET_SURFACE_STATE_YCBCR) = (uint32_t)args->scalarInput[1];
++			((uint8_t *)s->state->getBytesNoCopy())[SWEET_SURFACE_STATE_YCBCR] = (uint8_t)args->scalarInput[1];
+ 		}
+ 		IOLockUnlock(sweet_surface_lock);
+ 		s->release();
+@@ -1504,19 +1528,62 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+ }
+ 
++IOReturn
++IOSurfaceRootUserClient::trapRemoveCVValues(void *id, void *seedOut,
++    void *, void *, void *, void *)
++{
++	SweetSurface *s = sweet_surface_copy((uint32_t)(uintptr_t)id);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	IOLockLock(sweet_surface_lock);
++	uint32_t vseed = *sweet_state32(s, SWEET_SURFACE_STATE_VSEED);
++	IOLockUnlock(sweet_surface_lock);
++	s->release();
++	if (seedOut != NULL && copyout(&vseed, (user_addr_t)seedOut, sizeof(vseed)) != 0) {
++		return kIOReturnBadArgument;
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapRemoveBulk(void *id, void *maskArg,
++    void *, void *, void *, void *)
++{
++	SweetSurface *s = sweet_surface_copy((uint32_t)(uintptr_t)id);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	uint64_t mask = (uint64_t)(uintptr_t)maskArg;
++	uint8_t *bulk = (uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_BULK;
++	IOLockLock(sweet_surface_lock);
++	for (unsigned i = 0; i < 21; i++) {
++		if (mask & (1ull << i)) {
++			bzero(bulk + sweet_bulk_fields[i][0], sweet_bulk_fields[i][1] - sweet_bulk_fields[i][0]);
++		}
++	}
++	IOLockUnlock(sweet_surface_lock);
++	s->release();
++	return kIOReturnSuccess;
++}
++
+ static IOExternalTrap sweet_surface_traps[] = {
+-	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+-	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
++	[kSweetSurfaceTrapIncrementUse]   = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapDecrementUse]   = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapLock]           = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
++	[kSweetSurfaceTrapUnlock]         = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	/*
+ 	 * IOSurfaceClientRelease calls 4 and then 5 for one release: 4 only says the
+ 	 * client is about to go. Releasing at both dropped a surface's mapping while
+ 	 * another IOSurfaceRef of the task still used it (backboardd crashed in
+ 	 * IOSurfaceClientGetSeed reading the unmapped state page).
+ 	 */
+-	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDetach },
+-	[kSweetSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
++	[kSweetSurfaceTrapRelease]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDetach },
++	[kSweetSurfaceTrapReleaseFailed]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
++	[6]                               = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[7]                               = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapRemoveCVValues] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRemoveCVValues },
++	[kSweetSurfaceTrapRemoveBulk]     = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRemoveBulk },
+ };
+ 
+ IOExternalTrap *

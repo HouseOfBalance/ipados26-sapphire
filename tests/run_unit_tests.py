@@ -1104,6 +1104,68 @@ class TestXnuPatchsetIntegrity(unittest.TestCase):
         ):
             self.assertIn(token, joined_105)
 
+    def test_ipados26_iosurface_and_iomfb_abi_patch(self):
+        p107 = os.path.join(PATCHES_DIR, 'zz-0107-ipados26-iosurface-iomfb-abi.patch')
+        self.assertTrue(os.path.isfile(p107), f'Missing ABI patch: {p107}')
+        with open(p107, 'r', encoding='utf-8') as f:
+            text = f.read()
+
+        hunks, errs = validate_unified_patch_text(os.path.basename(p107), text)
+        self.assertGreaterEqual(hunks, 6)
+        self.assertEqual(errs, [], '\n'.join(errs))
+
+        added_by_file = {}
+        removed_by_file = {}
+        cur_file = None
+        for ln in text.splitlines():
+            if ln.startswith('+++ '):
+                raw = ln[4:].strip().split('\t')[0]
+                cur_file = raw[2:] if raw.startswith('b/') else raw
+                added_by_file.setdefault(cur_file, [])
+                removed_by_file.setdefault(cur_file, [])
+            elif cur_file and ln.startswith('+') and not ln.startswith('+++ '):
+                added_by_file[cur_file].append(ln[1:])
+            elif cur_file and ln.startswith('-') and not ln.startswith('--- '):
+                removed_by_file[cur_file].append(ln[1:])
+
+        surf_key = 'iokit/Kernel/arm/SweetSurface.cpp'
+        fb_key = 'iokit/Kernel/arm/SweetFramebuffer.cpp'
+        self.assertIn(surf_key, added_by_file)
+        self.assertIn(fb_key, added_by_file)
+
+        surf_added = '\n'.join(added_by_file[surf_key])
+        for req in (
+            '#define SWEET_SURFACE_RESULT_SIZE       0xc68',
+            '#define SWEET_SURFACE_BULK_SIZE         0x84',
+            '#define SWEET_SURFACE_STATE_YCBCR       0x6a',
+            '0x28',
+            '0x22',
+            '0x88 + i * 0x98',
+            'put64(out, 0x28,',
+            'put64(out, 0x30,',
+            'put64(out, 0x38,',
+            '0x2c',
+            '0x2d',
+            'trapRemoveBulk',
+        ):
+            self.assertIn(req, surf_added, f'Missing IOSurface ABI token in {surf_key}: {req}')
+
+        fb_added = '\n'.join(added_by_file[fb_key])
+        for req in (
+            '#define SWEET_FB_SWAP_REC_SIZE          0x560',
+            '#define SWEET_FB_SWAP_OFF_ID            0x98',
+            '#define SWEET_FB_SWAP_OFF_SURF          0x9c',
+            '#define SWEET_FB_SWAP_OFF_RECTA         0xac',
+            '#define SWEET_FB_SWAP_OFF_RECTB         0x10c',
+            '#define SWEET_FB_SWAP_OFF_MASK          0x14c',
+            'fPort[SWEET_FB_NOTIFY_TYPES]',
+            'case 90:',
+        ):
+            self.assertIn(req, fb_added, f'Missing IOMFB ABI token in {fb_key}: {req}')
+        # Verify all 3 SwapEnd consumers (swap, directPresent, present) migrated off 0x104
+        removed_104 = sum(1 for ln in removed_by_file[fb_key] if '0x104' in ln)
+        self.assertEqual(removed_104, 3, 'All 3 hardcoded 0x104 mask reads must be replaced')
+
 
 class TestRootfsTweaksAndCryptex(unittest.TestCase):
     """P1-9 & P2-10: Verify diskarbitrationd disablement, Cryptex mirroring, and /redwood defaults."""
