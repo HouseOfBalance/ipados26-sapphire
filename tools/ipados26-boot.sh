@@ -26,7 +26,7 @@ while [[ ${1:-} == --* ]]; do
 	--cellular) adt_opts+=(--cellular) ;;
 	--ipad-canvas) adt_opts+=(--ipad-canvas) ;;
 	--home-button) adt_opts+=(--home-button) ;;
-	--autoreboot) shift; autoreboot_args="sweet_autoreboot=$1 sweet_reboot=0 ufslogsecs=1" ;;
+	--autoreboot) shift; autoreboot_args="sweet_autoreboot=$1 sweet_reboot=0" ;;
 	--ufsroot) shift; ufsroot="$1" ;;
 	--ipa-fw)
 		shift
