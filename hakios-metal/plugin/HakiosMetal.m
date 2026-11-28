@@ -1134,26 +1134,37 @@ _Static_assert((NSUInteger)MTLFeatureSet_iOS_GPUFamily1_v1 == 0 &&
  */
 static id gArchitecture;
 
+/* Plain NSObject subclass that answers -name with @"apple4". */
+static id
+makeArchitectureStub(void)
+{
+	static Class stubClass;
+	if (stubClass == Nil) {
+		stubClass = objc_allocateClassPair(objc_getClass("NSObject"), "HakiosMTLArchitecture", 0);
+		if (stubClass == Nil) return nil;
+		class_addMethod(stubClass, sel_registerName("name"), imp_implementationWithBlock(^id (__unused id _self) {
+			return @"apple4";
+		}), "@@:");
+		objc_registerClassPair(stubClass);
+	}
+	return [[stubClass alloc] init];
+}
+
 static id
 deviceArchitecture(__unused id self, __unused SEL _cmd)
 {
 	if (gArchitecture == nil) {
+		/* First try the real MTLArchitecture if it exists and has -initWithName: */
 		Class archClass = objc_getClass("MTLArchitecture");
 		if (archClass != Nil) {
-			/* MTLArchitecture has -initWithName: or we set the ivar directly */
-			gArchitecture = [[archClass alloc] init];
-			/* Try setting the name through KVC; if that fails, the object itself is non-nil
-			 * which is enough to pass the nil assertion. */
-			@try {
-				[gArchitecture setValue:@"apple4" forKey:@"name"];
-			} @catch (id e) {
-				(void)e;
+			SEL initWithName = sel_registerName("initWithName:");
+			if (class_getInstanceMethod(archClass, initWithName) != NULL) {
+				gArchitecture = ((id (*)(id, SEL, id))objc_msgSend)([archClass alloc], initWithName, @"apple4");
 			}
 		}
-		if (gArchitecture == nil) {
-			/* Fallback: a dictionary that responds to .name via KVC */
-			gArchitecture = @{ @"name": @"apple4" };
-		}
+		/* Fallback: a stub that answers -name */
+		if (gArchitecture == nil)
+			gArchitecture = makeArchitectureStub();
 	}
 	return gArchitecture;
 }
