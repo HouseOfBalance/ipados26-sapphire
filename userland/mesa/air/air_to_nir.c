@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "nir_constant_expressions.h"
 #include "util/hash_table.h"
 #include "util/u_math.h"
 
@@ -50,9 +51,60 @@ air_note(struct air_ctx *c, const char *fmt, ...)
 
 /* -- values ------------------------------------------------------------- */
 
+static nir_def *
+fold_const_def(struct air_ctx *c, nir_def *def)
+{
+   if (!def || c->error[0] || def->parent_instr->type != nir_instr_type_alu)
+      return def;
+   nir_alu_instr *alu = nir_instr_as_alu(def->parent_instr);
+   unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
+   for (unsigned i = 0; i < num_inputs; i++)
+      fold_const_def(c, alu->src[i].src.ssa);
+
+   nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
+   unsigned bit_size = 0;
+   if (!nir_alu_type_get_type_size(nir_op_infos[alu->op].output_type))
+      bit_size = alu->def.bit_size;
+
+   for (unsigned i = 0; i < num_inputs; i++) {
+      if (bit_size == 0 &&
+          !nir_alu_type_get_type_size(nir_op_infos[alu->op].input_types[i]))
+         bit_size = alu->src[i].src.ssa->bit_size;
+      nir_instr *si = alu->src[i].src.ssa->parent_instr;
+      if (si->type != nir_instr_type_load_const)
+         return def;
+      nir_load_const_instr *lc = nir_instr_as_load_const(si);
+      for (unsigned j = 0; j < nir_ssa_alu_instr_src_components(alu, i); j++)
+         src[i][j] = lc->value[alu->src[i].swizzle[j]];
+   }
+   if (bit_size == 0)
+      bit_size = 32;
+
+   nir_const_value dest[NIR_MAX_VEC_COMPONENTS] = { 0 };
+   nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
+   for (unsigned i = 0; i < num_inputs; i++)
+      srcs[i] = src[i];
+   nir_eval_const_opcode(alu->op, dest, alu->def.num_components, bit_size, srcs,
+                         c->nir->info.float_controls_execution_mode);
+
+   nir_cursor saved = c->b.cursor;
+   c->b.cursor = nir_before_instr(&alu->instr);
+   nir_def *imm = nir_build_imm(&c->b, alu->def.num_components, alu->def.bit_size, dest);
+   if (saved.option == nir_cursor_after_instr && saved.instr == &alu->instr)
+      saved = nir_after_instr(imm->parent_instr);
+   if (c->const_cursor.option == nir_cursor_after_instr &&
+       c->const_cursor.instr == &alu->instr)
+      c->const_cursor = nir_after_instr(imm->parent_instr);
+   nir_def_replace(&alu->def, imm);
+   nir_instr_free(&alu->instr);
+   c->b.cursor = saved;
+   return imm;
+}
+
 struct air_val *
 air_val_ssa(struct air_ctx *c, nir_def *def)
 {
+   def = fold_const_def(c, def);
    struct air_val *v = rzalloc(c->mem_ctx, struct air_val);
    v->kind = AIR_VAL_SSA;
    v->def = def;
@@ -336,7 +388,18 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
       if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
          unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
          struct air_val *v = air_val_agg(c, n);
-         /* fields stay NONE until insertvalue puts something there */
+         /* leaf fields stay NULL until insertvalue puts something there; nested
+          * structs/arrays need their skeleton so multi-index insertvalue works
+          */
+         for (unsigned i = 0; i < n; i++) {
+            const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem;
+            if (et->kind == AIR_TYPE_STRUCT || et->kind == AIR_TYPE_ARRAY) {
+               struct air_constant u = { .base = { .kind = AIR_VALUE_CONSTANT, .type = et },
+                                         .ckind = k->ckind };
+               if (!(v->elems[i] = air_constant_val(c, &u)))
+                  return NULL;
+            }
+         }
          return v;
       }
       if (t->kind == AIR_TYPE_POINTER) {
@@ -511,6 +574,23 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
    nir_def *res;
    switch (ptr.class) {
    case AIR_PTR_UBO:
+      if (c->options && c->options->known_ubo_bytes &&
+          ptr.binding == c->options->known_ubo_binding &&
+          nir_src_is_const(nir_src_for_ssa(off)) && (bits % 8) == 0) {
+         uint64_t at = nir_src_as_uint(nir_src_for_ssa(off));
+         unsigned nb = bits / 8;
+         if (at + (uint64_t)comps * nb <= c->options->known_ubo_size) {
+            nir_const_value vals[NIR_MAX_VEC_COMPONENTS] = { 0 };
+            const uint8_t *src = c->options->known_ubo_bytes + at;
+            for (unsigned k = 0; k < comps; k++) {
+               uint64_t raw = 0;
+               memcpy(&raw, src + k * nb, nb);
+               vals[k] = nir_const_value_for_raw_uint(raw, bits);
+            }
+            res = nir_build_imm(&c->b, comps, bits, vals);
+            break;
+         }
+      }
       res = nir_load_ubo(&c->b, comps, bits, nir_imm_int(&c->b, ptr.binding), off,
                          .align_mul = align, .align_offset = 0, .range_base = 0, .range = ~0);
       break;
@@ -525,6 +605,21 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       res = nir_load_scratch(&c->b, comps, bits, off, .align_mul = align);
       break;
    case AIR_PTR_CONSTANT_DATA:
+      if (nir_src_is_const(nir_src_for_ssa(off)) && (bits % 8) == 0) {
+         uint64_t at = nir_src_as_uint(nir_src_for_ssa(off));
+         unsigned nb = bits / 8;
+         if (at + (uint64_t)comps * nb <= c->nir->constant_data_size) {
+            nir_const_value vals[NIR_MAX_VEC_COMPONENTS] = { 0 };
+            const uint8_t *src = (const uint8_t *)c->nir->constant_data + at;
+            for (unsigned k = 0; k < comps; k++) {
+               uint64_t raw = 0;
+               memcpy(&raw, src + k * nb, nb);
+               vals[k] = nir_const_value_for_raw_uint(raw, bits);
+            }
+            res = nir_build_imm(&c->b, comps, bits, vals);
+            break;
+         }
+      }
       res = nir_load_constant(&c->b, comps, bits, off, .base = 0, .range = c->nir->constant_data_size,
                               .align_mul = align);
       break;
@@ -579,7 +674,7 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       return air_error(c, "instruction: a load through a %s pointer",
                        ptr.class == AIR_PTR_NONE ? "null" : "texture or sampler"), NULL;
    }
-   return as_bool ? nir_ine_imm(&c->b, res, 0) : res;
+   return as_bool ? fold_const_def(c, nir_ine_imm(&c->b, res, 0)) : res;
 }
 
 void
@@ -596,7 +691,7 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
 {
    unsigned comps = value->num_components;
    if (value->bit_size == 1) {
-      value = nir_b2iN(&c->b, value, 8);
+      value = fold_const_def(c, nir_b2iN(&c->b, value, 8));
    }
    if (!align)
       align = MAX2(value->bit_size / 8, 1);
@@ -616,8 +711,24 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
       nir_store_scratch(&c->b, value, off, .align_mul = align,
                         .write_mask = BITFIELD_MASK(comps));
       return true;
-   case AIR_PTR_UBO:
    case AIR_PTR_CONSTANT_DATA:
+      if (c->in_static_init) {
+         unsigned nb = value->bit_size / 8;
+         if (!nb || !nir_src_is_const(nir_src_for_ssa(off)) ||
+             !nir_src_is_const(nir_src_for_ssa(value)))
+            return air_error(c, "instruction: a non-constant store in air.static_init");
+         uint64_t at = nir_src_as_uint(nir_src_for_ssa(off));
+         if (at + (uint64_t)comps * nb > c->nir->constant_data_size)
+            return air_error(c, "instruction: an out-of-bounds store in air.static_init");
+         uint8_t *dst = (uint8_t *)c->nir->constant_data + at;
+         for (unsigned k = 0; k < comps; k++) {
+            uint64_t raw = nir_src_comp_as_uint(nir_src_for_ssa(value), k);
+            memcpy(dst + k * nb, &raw, nb);
+         }
+         return true;
+      }
+      return air_error(c, "instruction: a store into constant memory");
+   case AIR_PTR_UBO:
       return air_error(c, "instruction: a store into constant memory");
    case AIR_PTR_ARGBUF:
       /* Writing a descriptor from inside the shader. The handle it would write
@@ -1686,6 +1797,21 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
 }
 
 static bool
+md_fc_enabled(struct air_ctx *c, const struct air_md *node)
+{
+   const struct air_md *fc = md_key_node(node, "air.function_constant");
+   if (!fc || !fc->num_ops || !fc->ops[0] || fc->ops[0]->kind != AIR_MD_VALUE)
+      return true;
+   struct air_val *pv = air_get(c, fc->ops[0]->value);
+   if (!pv || pv->kind != AIR_VAL_PTR)
+      return true;
+   nir_def *d = air_load_ptr(c, pv->ptr, pv->ptr.pointee, 1);
+   if (!d || !nir_src_is_const(nir_src_for_ssa(d)))
+      return true;
+   return nir_src_as_uint(nir_src_for_ssa(d)) != 0;
+}
+
+static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
    uint64_t param;
@@ -1695,6 +1821,15 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return air_error(c, "interface: input for parameter %u of %u", (unsigned)param,
                        c->fn->num_args);
    const struct air_type *t = c->fn->args[param].type;
+
+   if (!md_fc_enabled(c, node)) {
+      struct air_constant u = {
+         .base = { .kind = AIR_VALUE_CONSTANT, .type = t },
+         .ckind = AIR_CONST_UNDEF,
+      };
+      c->params[param] = air_constant_val(c, &u);
+      return c->params[param] != NULL;
+   }
 
    /* resources */
    if (md_key(node, "air.buffer") >= 0) {
@@ -2010,6 +2145,11 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
 {
    unsigned location = ~0u, index = 0;
    const char *name = md_key_str(node, "air.arg_name");
+
+   if (!md_fc_enabled(c, node)) {
+      c->outputs[field].disabled = true;
+      return true;
+   }
 
    int rt = md_key(node, "air.render_target");
    if (rt >= 0) {
@@ -2516,6 +2656,15 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          if (!val_is_pointerish(pa) || !val_is_pointerish(pb))
             return air_error(c, "instruction: a select between a pointer and "
                                 "something that is not one");
+         nir_def *pc = air_get_ssa(c, in->operands[0]);
+         if (!pc)
+            return false;
+         if (pc->num_components != 1)
+            return air_error(c, "instruction: a vector select between pointers");
+         if (nir_src_is_const(nir_src_for_ssa(pc))) {
+            air_set(c, &in->base, nir_src_as_bool(nir_src_for_ssa(pc)) ? pa : pb);
+            return true;
+         }
          /* A choice between two members of an argument buffer cannot be kept
           * the way a choice between two buffers can: AIR_VAL_PTR_SELECT loads
           * both sides and selects the values, and a texture or a sampler is
@@ -2533,11 +2682,6 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             return air_error(c, "instruction: a select between two different places in "
                                 "an argument buffer");
          }
-         nir_def *pc = air_get_ssa(c, in->operands[0]);
-         if (!pc)
-            return false;
-         if (pc->num_components != 1)
-            return air_error(c, "instruction: a vector select between pointers");
          air_set(c, &in->base, air_val_ptr_select(c, pc, pa, pb));
          return true;
       }
@@ -2548,6 +2692,10 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return false;
       if (cond->num_components > 1 && cond->num_components != x->num_components)
          return air_error(c, "instruction: a select whose condition does not match its values");
+      if (cond->num_components == 1 && nir_src_is_const(nir_src_for_ssa(cond))) {
+         air_set(c, &in->base, air_val_ssa(c, nir_src_as_bool(nir_src_for_ssa(cond)) ? x : y));
+         return true;
+      }
       air_set(c, &in->base, air_val_ssa(c, nir_bcsel(&c->b, cond, x, y)));
       return true;
    }
@@ -2565,11 +2713,17 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       nir_def *i = air_get_ssa(c, in->operands[2]);
       if (!v || !x || !i)
          return false;
-      if (!nir_src_is_const(nir_src_for_ssa(i)))
-         return air_error(c, "instruction: insertelement at a run-time index");
-      air_set(c, &in->base,
-              air_val_ssa(c, nir_vector_insert_imm(&c->b, v, x,
-                                                   nir_src_as_uint(nir_src_for_ssa(i)))));
+      if (nir_src_is_const(nir_src_for_ssa(i))) {
+         air_set(c, &in->base,
+                 air_val_ssa(c, nir_vector_insert_imm(&c->b, v, x,
+                                                      nir_src_as_uint(nir_src_for_ssa(i)))));
+         return true;
+      }
+      nir_def *idx = nir_u2u32(&c->b, i);
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned k = 0; k < v->num_components; k++)
+         comps[k] = nir_bcsel(&c->b, nir_ieq_imm(&c->b, idx, k), x, nir_channel(&c->b, v, k));
+      air_set(c, &in->base, air_val_ssa(c, nir_vec(&c->b, comps, v->num_components)));
       return true;
    }
    case AIR_OP_SHUFFLEVEC: {
@@ -2827,6 +2981,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       if (v->kind != AIR_VAL_AGG || v->num_elems != rt->num_members)
          return air_error(c, "instruction: a returned struct that was never built");
       for (unsigned i = 0; i < v->num_elems; i++) {
+         if (c->outputs[i].disabled)
+            continue;
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
@@ -2941,53 +3097,209 @@ val_holds_ptr(const struct air_val *v)
  * phis are all keyed on this function's own objects, and leaving the caller's
  * entries in place would let a callee resolve a value it cannot see.
  */
+static bool
+val_holds_ssa(const struct air_val *v)
+{
+   if (!v)
+      return false;
+   if (v->kind == AIR_VAL_SSA || v->kind == AIR_VAL_PTR_SELECT)
+      return true;
+   if (v->kind == AIR_VAL_PTR)
+      return v->ptr.offset != NULL;
+   if (v->kind == AIR_VAL_AGG) {
+      for (unsigned i = 0; i < v->num_elems; i++)
+         if (val_holds_ssa(v->elems[i]))
+            return true;
+   }
+   return false;
+}
+
+static unsigned
+count_agg_leaf_params(const struct air_type *t)
+{
+   if (ret_member_is_number(t))
+      return 1;
+   if (t->kind == AIR_TYPE_STRUCT) {
+      unsigned n = 0;
+      for (unsigned i = 0; i < t->num_members; i++)
+         n += count_agg_leaf_params(t->members[i]);
+      return n;
+   }
+   if (t->kind == AIR_TYPE_ARRAY)
+      return (unsigned)t->count * count_agg_leaf_params(t->elem);
+   return 0;
+}
+
+static void
+decl_agg_leaf_params(struct air_ctx *c, const struct air_type *t,
+                     nir_parameter *params, unsigned *idx)
+{
+   if (ret_member_is_number(t)) {
+      params[(*idx)++] = (nir_parameter){
+         .num_components = (uint8_t)air_nir_components(t),
+         .bit_size = (uint8_t)air_nir_bit_size(c, t),
+      };
+      return;
+   }
+   if (t->kind == AIR_TYPE_STRUCT) {
+      for (unsigned i = 0; i < t->num_members; i++)
+         decl_agg_leaf_params(c, t->members[i], params, idx);
+   } else if (t->kind == AIR_TYPE_ARRAY) {
+      for (unsigned i = 0; i < t->count; i++)
+         decl_agg_leaf_params(c, t->elem, params, idx);
+   }
+}
+
+static struct air_val *
+load_agg_leaf_params(struct air_ctx *c, const struct air_type *t, unsigned *pidx)
+{
+   if (ret_member_is_number(t))
+      return air_val_ssa(c, nir_load_param(&c->b, (*pidx)++));
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)t->count;
+      struct air_val *agg = air_val_agg(c, n);
+      for (unsigned i = 0; i < n; i++) {
+         const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem;
+         agg->elems[i] = load_agg_leaf_params(c, et, pidx);
+      }
+      return agg;
+   }
+   return NULL;
+}
+
+static void
+emit_agg_call_params(struct air_ctx *c, const struct air_type *t,
+                     const struct air_val *v, nir_call_instr *call, unsigned *idx)
+{
+   if (ret_member_is_number(t)) {
+      nir_def *d = (v && v->kind == AIR_VAL_SSA) ? v->def
+                      : nir_undef(&c->b, air_nir_components(t), air_nir_bit_size(c, t));
+      call->params[(*idx)++] = nir_src_for_ssa(d);
+      return;
+   }
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)t->count;
+      for (unsigned i = 0; i < n; i++) {
+         const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem;
+         const struct air_val *ev =
+            (v && v->kind == AIR_VAL_AGG && i < v->num_elems) ? v->elems[i] : NULL;
+         emit_agg_call_params(c, et, ev, call, idx);
+      }
+   }
+}
+
+enum callee_arg_mode {
+   CALLEE_ARG_BOUND = 0,
+   CALLEE_ARG_SSA = 1,
+   CALLEE_ARG_PTR_OFFSET = 2,
+   CALLEE_ARG_AGG = 3,
+};
+
+struct callee_arg_key {
+   uint8_t mode;
+   uint8_t ptr_class;
+   uint8_t is_image;
+   uint8_t has_ptr;
+   uint32_t binding;
+   const struct air_type *pointee;
+};
+
+struct callee_spec_key {
+   const struct air_function *f;
+   unsigned num_args;
+   struct callee_arg_key args[];
+};
+
+static uint32_t
+callee_spec_hash(const void *k)
+{
+   const struct callee_spec_key *sk = k;
+   uint32_t h = _mesa_hash_pointer(sk->f);
+   return _mesa_hash_data_with_seed(sk->args, sk->num_args * sizeof(sk->args[0]), h);
+}
+
+static bool
+callee_spec_equal(const void *a, const void *b)
+{
+   const struct callee_spec_key *ka = a, *kb = b;
+   if (ka->f != kb->f || ka->num_args != kb->num_args)
+      return false;
+   return !memcmp(ka->args, kb->args, ka->num_args * sizeof(ka->args[0]));
+}
+
 static nir_function *
 translate_callee(struct air_ctx *c, const struct air_function *f,
-                 struct air_val **argv, bool *is_param)
+                 struct air_val **argv, uint8_t *arg_mode)
 {
-   /* A texture, sampler or buffer argument is not a value in this frontend: it
-    * is resolved at translation time into a binding, and tex_handle wants an
-    * AIR_VAL_PTR rather than an SSA def. Such an argument is bound from the
-    * caller's own resolution and takes no NIR parameter, which specialises the
-    * callee to its call site -- so it is not cached. Each of the four modules
-    * that needs this has exactly one call site, counted beforehand.
-    *
-    * A pointer carrying a byte offset is refused instead: that offset is an
-    * nir_def of the CALLER's impl, and using it here would be the same
-    * cross-function def/use that the globals used to cause.
-    */
-   bool specialised = false;
+   bool specialised = false, spec_cacheable = !c->in_static_init;
    for (unsigned i = 0; i < f->num_args; i++) {
-      /* A struct holding a pointer counts as one too: CoreImage passes a
-       * texture and a sampler as metal::texture2d and metal::sampler, which
-       * are one-field structs wrapping the address-space-1 and -2 pointers.
-       * Passing such a struct as a NIR value would hand the callee something
-       * it then takes extractvalue of, and extractvalue of a value that is not
-       * an aggregate here is exactly the error this used to produce.
-       */
-      bool ptr = argv && argv[i] && (argv[i]->kind == AIR_VAL_PTR ||
-                                     val_holds_ptr(argv[i]));
-      if (ptr && argv[i]->kind == AIR_VAL_PTR && argv[i]->ptr.offset) {
-         air_error(c, "intrinsic: a call passing a pointer at a computed offset as "
-                      "argument %u, which would use the caller's own value here", i);
-         return NULL;
-      }
-      /* The same reason, for the two pointers that are values: a chosen
-       * pointer's condition is a def of the CALLER's impl, and a slot's
-       * soundness rests on every use being in one block of one function.
-       */
       if (argv && argv[i] && argv[i]->kind == AIR_VAL_PTR_SELECT) {
          air_error(c, "intrinsic: a call passing a pointer chosen at run time as "
                       "argument %u", i);
          return NULL;
       }
-      is_param[i] = !ptr;
-      specialised |= ptr;
+      if (argv && argv[i] && argv[i]->kind == AIR_VAL_PTR) {
+         specialised = true;
+         arg_mode[i] = argv[i]->ptr.offset ? CALLEE_ARG_PTR_OFFSET : CALLEE_ARG_BOUND;
+         continue;
+      }
+      if (argv && argv[i] && argv[i]->kind == AIR_VAL_AGG && !val_holds_ssa(argv[i])) {
+         /* Non-SSA aggregates: one-field metal::texture / metal::sampler structs
+          * and tail-padding arrays such as `[8 x i8] undef`.
+          */
+         specialised = true;
+         arg_mode[i] = CALLEE_ARG_BOUND;
+         if (val_holds_ptr(argv[i]) &&
+             !(argv[i]->num_elems == 1 && argv[i]->elems[0] &&
+               argv[i]->elems[0]->kind == AIR_VAL_PTR &&
+               !argv[i]->elems[0]->ptr.offset))
+            spec_cacheable = false;
+         continue;
+      }
+      if (argv && argv[i] && val_holds_ptr(argv[i])) {
+         air_error(c, "intrinsic: a call passing an aggregate holding a computed pointer "
+                      "as argument %u", i);
+         return NULL;
+      }
+      if (f->args[i].type->kind == AIR_TYPE_STRUCT ||
+          f->args[i].type->kind == AIR_TYPE_ARRAY) {
+         arg_mode[i] = CALLEE_ARG_AGG;
+         continue;
+      }
+      arg_mode[i] = CALLEE_ARG_SSA;
    }
 
-   struct hash_entry *e = specialised ? NULL : _mesa_hash_table_search(c->fns, f);
-   if (e)
-      return e->data;
+   struct callee_spec_key *skey = NULL;
+   if (!specialised) {
+      struct hash_entry *e = _mesa_hash_table_search(c->fns, f);
+      if (e)
+         return e->data;
+   } else if (spec_cacheable && c->spec_fns) {
+      size_t ksz = sizeof(*skey) + f->num_args * sizeof(skey->args[0]);
+      skey = rzalloc_size(c->mem_ctx, ksz);
+      skey->f = f;
+      skey->num_args = f->num_args;
+      for (unsigned i = 0; i < f->num_args; i++) {
+         skey->args[i].mode = arg_mode[i];
+         const struct air_ptr *p = NULL;
+         if (argv && argv[i] && argv[i]->kind == AIR_VAL_PTR)
+            p = &argv[i]->ptr;
+         else if (arg_mode[i] == CALLEE_ARG_BOUND && argv && argv[i] &&
+                  argv[i]->kind == AIR_VAL_AGG && argv[i]->num_elems == 1 &&
+                  argv[i]->elems[0] && argv[i]->elems[0]->kind == AIR_VAL_PTR)
+            p = &argv[i]->elems[0]->ptr;
+         if (p) {
+            skey->args[i].has_ptr = 1;
+            skey->args[i].ptr_class = (uint8_t)p->class;
+            skey->args[i].is_image = p->is_image ? 1 : 0;
+            skey->args[i].binding = p->binding;
+            skey->args[i].pointee = p->pointee;
+         }
+      }
+      struct hash_entry *e = _mesa_hash_table_search(c->spec_fns, skey);
+      if (e)
+         return e->data;
+   }
 
    if (f->is_declaration || !f->num_blocks) {
       air_error(c, "intrinsic: a call of %s, which the module only declares",
@@ -2997,13 +3309,6 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
 
    const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
-   /* A struct return takes one out-parameter per member rather than one for the
-    * whole value. Four of QuartzCore's vertex shaders are nothing but a wrapper
-    * around such a function -- `tail call fastcc`, then extractvalue of each
-    * field -- and before this they stopped at the call with "an aggregate where
-    * a number belongs", which was emit_return inside the callee asking for the
-    * returned struct as a register.
-    */
    bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
    unsigned nret = 0;
    if (ret_struct) {
@@ -3012,7 +3317,13 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    } else if (has_ret) {
       nret = 1;
    }
-   unsigned nparams = f->num_args + nret;
+   unsigned nparams = nret;
+   for (unsigned i = 0; i < f->num_args; i++) {
+      if (arg_mode[i] == CALLEE_ARG_AGG)
+         nparams += count_agg_leaf_params(f->args[i].type);
+      else if (arg_mode[i] != CALLEE_ARG_BOUND)
+         nparams += 1;
+   }
    nir_function *fn = nir_function_create(c->nir, f->base.name ? f->base.name : "callee");
    fn->num_params = nparams;
    fn->params = rzalloc_array(c->nir, nir_parameter, MAX2(nparams, 1));
@@ -3041,22 +3352,33 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
       };
    }
    for (unsigned i = 0; i < f->num_args; i++) {
-      if (!is_param[i])
+      if (arg_mode[i] == CALLEE_ARG_BOUND)
          continue;
+      if (arg_mode[i] == CALLEE_ARG_PTR_OFFSET) {
+         fn->params[idx++] = (nir_parameter){ .num_components = 1, .bit_size = 32 };
+         continue;
+      }
+      if (arg_mode[i] == CALLEE_ARG_AGG) {
+         decl_agg_leaf_params(c, f->args[i].type, fn->params, &idx);
+         continue;
+      }
       const struct air_type *at = f->args[i].type;
       fn->params[idx++] = (nir_parameter){
          .num_components = (uint8_t)air_nir_components(at),
          .bit_size = (uint8_t)air_nir_bit_size(c, at),
       };
    }
-   fn->num_params = idx;   /* the pointers took no parameter */
+   fn->num_params = idx;
 
    /* cached before the body is translated, so that a callee which calls itself
     * meets its own declaration rather than being translated for ever */
-   if (!specialised)
+   if (!specialised) {
       _mesa_hash_table_insert(c->fns, f, fn);
-   else
+   } else {
       _mesa_hash_table_insert(c->fns, fn, fn);
+      if (skey && c->spec_fns)
+         _mesa_hash_table_insert(c->spec_fns, skey, fn);
+   }
 
    nir_builder saved_b = c->b;
    const struct air_function *saved_fn = c->fn;
@@ -3065,9 +3387,6 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    nir_deref_instr *saved_ret = c->ret_deref;
    nir_deref_instr **saved_ret_fields = c->ret_fields;
    unsigned saved_num_ret_fields = c->num_ret_fields;
-   /* a constant of the caller is a def of the caller's impl, so the place
-    * constants are built belongs to the function being translated, like the
-    * values table above */
    nir_cursor saved_consts = c->const_cursor;
 
    c->fn = f;
@@ -3076,10 +3395,6 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->phi_cursors = _mesa_pointer_hash_table_create(c->mem_ctx);
    c->phi_regs = _mesa_pointer_hash_table_create(c->mem_ctx);
    c->b = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));
-   /* as for the entry point: this translator emits an unstructured CFG with
-    * nir_goto, and nir_goto_if asserts on a structured impl. A new impl is
-    * structured by default, so a callee crashed on its first branch -- which
-    * is what the corpus's reader count caught, 456 falling to 454. */
    c->b.impl->structured = false;
    c->const_cursor = nir_before_impl(c->b.impl);
    c->ret_deref = NULL;
@@ -3090,10 +3405,6 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    materialise_globals(c);
 
    bool ok = true;
-   /* The caller passes each deref's own def and the callee casts it back, which
-    * is the convention nir_functions.c documents: load_param is replaced by the
-    * call's source at inline time and nir_opt_deref removes the cast afterwards.
-    */
    if (ret_struct) {
       c->ret_fields = rzalloc_array(c->mem_ctx, nir_deref_instr *,
                                     MAX2(rt->num_members, 1));
@@ -3113,8 +3424,18 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    }
    unsigned pidx = nret;
    for (unsigned i = 0; i < f->num_args && ok; i++) {
-      if (!is_param[i]) {
-         air_set(c, &f->args[i], argv[i]);   /* the caller's own resolution */
+      if (arg_mode[i] == CALLEE_ARG_BOUND) {
+         air_set(c, &f->args[i], argv[i]);
+         continue;
+      }
+      if (arg_mode[i] == CALLEE_ARG_PTR_OFFSET) {
+         struct air_ptr p = argv[i]->ptr;
+         p.offset = nir_load_param(&c->b, pidx++);
+         air_set(c, &f->args[i], air_val_ptr(c, p));
+         continue;
+      }
+      if (arg_mode[i] == CALLEE_ARG_AGG) {
+         air_set(c, &f->args[i], load_agg_leaf_params(c, f->args[i].type, &pidx));
          continue;
       }
       air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
@@ -3138,12 +3459,6 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
 /* A call of a function this module defines. The callee is translated as a
  * nir_function (above) and the call becomes a nir_call, which
  * nir_inline_functions folds in after the whole shader is translated.
- *
- * This used to be refused outright, with a comment saying no system shader
- * needed it because Apple's own inliner had already flattened every one. That
- * was not true: six entry points of the corpus call a function in their module
- * and five of them are compute kernels, which is how the claim went unnoticed
- * -- nothing dispatched a kernel until there was something to dispatch it with.
  */
 bool
 air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *name)
@@ -3167,14 +3482,14 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    /* resolved in the CALLER's value map, which is the live one here */
    struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *,
                                          MAX2(f->num_args, 1));
-   bool *is_param = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_args, 1));
+   uint8_t *arg_mode = rzalloc_array(c->mem_ctx, uint8_t, MAX2(f->num_args, 1));
    for (unsigned i = 0; i < f->num_args; i++) {
       argv[i] = air_get(c, in->operands[i + 1]);
       if (!argv[i])
          return false;
    }
 
-   nir_function *fn = translate_callee(c, f, argv, is_param);
+   nir_function *fn = translate_callee(c, f, argv, arg_mode);
    if (!fn)
       return false;   /* translate_callee has said why */
 
@@ -3183,11 +3498,6 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
 
    nir_variable *tmp = NULL;
-   /* One local per member for a struct return, in the member order
-    * translate_callee made its parameters from; the ones with no parameter stay
-    * NULL and the aggregate's element for them stays NULL too, which is the
-    * same thing an extractvalue of an undef field already reads.
-    */
    nir_variable **fields = ret_struct ?
       rzalloc_array(c->mem_ctx, nir_variable *, MAX2(rt->num_members, 1)) : NULL;
    nir_call_instr *call = nir_call_instr_create(c->nir, fn);
@@ -3208,8 +3518,16 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    }
    /* operand 0 is the callee; the arguments follow it */
    for (unsigned i = 0; i < f->num_args; i++) {
-      if (!is_param[i])
+      if (arg_mode[i] == CALLEE_ARG_BOUND)
          continue;
+      if (arg_mode[i] == CALLEE_ARG_PTR_OFFSET) {
+         call->params[idx++] = nir_src_for_ssa(argv[i]->ptr.offset);
+         continue;
+      }
+      if (arg_mode[i] == CALLEE_ARG_AGG) {
+         emit_agg_call_params(c, f->args[i].type, argv[i], call, &idx);
+         continue;
+      }
       nir_def *a = air_get_ssa(c, in->operands[i + 1]);
       if (!a)
          return air_error(c, "intrinsic: argument %u of %s is not a value this can pass",
@@ -3287,7 +3605,7 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
 
    struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *,
                                          MAX2(f->num_args, 1));
-   bool *is_param = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_args, 1));
+   uint8_t *arg_mode = rzalloc_array(c->mem_ctx, uint8_t, MAX2(f->num_args, 1));
 
    /* Eleven of the corpus's library functions are CoreImage's sampling helpers,
     * and they take what CoreImage hands a stitched function: a texture, a
@@ -3330,7 +3648,6 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
          struct air_val *agg = air_val_agg(c, 1);
          agg->elems[0] = air_val_ptr(c, p);
          argv[i] = agg;
-         is_param[i] = false;
          continue;
       }
 
@@ -3346,7 +3663,6 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
          add_resource(c, AIR_RESOURCE_CONSTANT_BUFFER, next_ubo++, 256, true, false,
                       i, arg_md(in_md, i));
          argv[i] = air_val_ptr(c, p);
-         is_param[i] = false;
          continue;
       }
 
@@ -3367,7 +3683,6 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
       if (!v)
          return false;
       argv[i] = air_val_ssa(c, v);
-      is_param[i] = true;
    }
 
    const struct air_type *rt = f->fn_type->elem;
@@ -3379,7 +3694,7 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
                re->kind != AIR_TYPE_INT))
       return air_error(c, "library: the return value is neither a scalar nor a vector");
 
-   nir_function *fn = translate_callee(c, f, argv, is_param);
+   nir_function *fn = translate_callee(c, f, argv, arg_mode);
    if (!fn)
       return false;   /* translate_callee has said why */
 
@@ -3394,14 +3709,12 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
    unsigned idx = 0;
    call->params[idx++] = nir_src_for_ssa(&nir_build_deref_var(&c->b, tmp)->def);
    for (unsigned i = 0; i < f->num_args; i++) {
-      /* only the arguments translate_callee made parameters: a texture, a
-       * sampler or a constant pointer was bound into the callee instead, and
-       * has no SSA def to pass. Passing one anyway inserts a call whose source
-       * has no value, which NIR dereferences while adding uses -- a segfault
-       * inside nir_instr_insert rather than a message.
-       */
-      if (!is_param[i])
+      if (arg_mode[i] == CALLEE_ARG_BOUND)
          continue;
+      if (arg_mode[i] == CALLEE_ARG_PTR_OFFSET) {
+         call->params[idx++] = nir_src_for_ssa(argv[i]->ptr.offset);
+         continue;
+      }
       nir_def *a = argv[i] ? argv[i]->def : NULL;
       if (!a)
          return air_error(c, "library: argument %u has no value to pass", i);
@@ -3456,13 +3769,28 @@ ptr_class_has_byte_offset(enum air_ptr_class cls)
 }
 
 static bool
-resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *reachable,
-                    nir_builder *entry)
+phi_edge_may_be_live(const struct air_block *pred, const struct air_block *dst,
+                     const bool *reachable, const bool *visited, const bool *live,
+                     const struct air_block *const *const_succ)
+{
+   if (!pred || !reachable[pred->index])
+      return false;
+   if (!visited[pred->index])
+      return true;   /* back-edge */
+   return live[pred->index] &&
+          (!const_succ[pred->index] || const_succ[pred->index] == dst);
+}
+
+static bool
+resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in,
+                    const struct air_block *blk, const bool *reachable,
+                    const bool *visited, const bool *live,
+                    const struct air_block *const *const_succ, nir_builder *entry)
 {
    struct air_val *first = NULL;
    bool all_same = true, has_backedge = false;
    for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !reachable[in->targets[k]->index])
+      if (!phi_edge_may_be_live(in->targets[k], blk, reachable, visited, live, const_succ))
          continue;
       if (is_undef_ptr_const(in->operands[k]))
          continue;
@@ -3536,11 +3864,24 @@ translate_body(struct air_ctx *c)
    unsigned *order = rzalloc_array(c->mem_ctx, unsigned, MAX2(f->num_blocks, 1));
    unsigned num_order = reverse_post_order(c, f, order);
    bool *reachable = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
+   bool *visited = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
+   bool *live = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
+   const struct air_block **const_succ =
+      rzalloc_array(c->mem_ctx, const struct air_block *, MAX2(f->num_blocks, 1));
    for (unsigned oi = 0; oi < num_order; oi++)
       reachable[order[oi]] = true;
+   if (f->num_blocks)
+      live[0] = true;
 
    for (unsigned oi = 0; oi < num_order; oi++) {
       unsigned bi = order[oi];
+      if (!live[bi]) {
+         /* Even if a loop has a back-edge inside an untaken branch, no live
+          * forward edge entered it; mark visited so downstream phis ignore it.
+          */
+         visited[bi] = true;
+         continue;
+      }
       const struct air_block *blk = &f->blocks[bi];
       if (!blk->num_insts)
          return air_error(c, "instruction: block %u has no terminator", bi);
@@ -3553,8 +3894,37 @@ translate_body(struct air_ctx *c)
          if (in->op != AIR_OP_PHI)
             continue;
          if (in->base.type->kind == AIR_TYPE_POINTER) {
-            if (!resolve_pointer_phi(c, in, reachable, &entry))
+            if (!resolve_pointer_phi(c, in, blk, reachable, visited, live,
+                                     const_succ, &entry))
                return false;
+            continue;
+         }
+         bool has_backedge = false, all_same = true;
+         struct air_val *first_val = NULL;
+         for (unsigned k = 0; k < in->num_operands; k++) {
+            const struct air_block *pred = in->targets[k];
+            if (!phi_edge_may_be_live(pred, blk, reachable, visited, live, const_succ))
+               continue;
+            if (!visited[pred->index]) {
+               has_backedge = true;
+               break;
+            }
+            const struct air_constant *pk = air_value_as_constant(in->operands[k]);
+            if (pk && (pk->ckind == AIR_CONST_UNDEF || pk->ckind == AIR_CONST_POISON))
+               continue;
+            struct air_val *pv = air_get(c, in->operands[k]);
+            if (!pv || pv->kind != AIR_VAL_SSA) {
+               has_backedge = true;
+               break;
+            }
+            if (!first_val)
+               first_val = pv;
+            else if (first_val->def != pv->def)
+               all_same = false;
+         }
+         if (!has_backedge && all_same && first_val) {
+            air_set(c, &in->base, first_val);
+            _mesa_hash_table_remove_key(c->phi_regs, in);
             continue;
          }
          struct hash_entry *e = _mesa_hash_table_search(c->phi_regs, in);
@@ -3566,13 +3936,7 @@ translate_body(struct air_ctx *c)
          const struct air_inst *in = blk->insts[i];
          if (in->op == AIR_OP_PHI)
             continue;
-         /* c->error as well as the return value: a refusal raised by something
-          * that cannot report one upwards -- air_nir_bit_size, handed a width
-          * NIR does not have -- must stop the walk here rather than let the
-          * next instruction be built on top of it.
-          */
          if (!translate_instruction(c, in) || c->error[0]) {
-            /* say where, so the corpus report points at a line of the module */
             char where[64];
             snprintf(where, sizeof(where), " (block %u, instruction %u, opcode %u)",
                      bi, i, in->op);
@@ -3582,16 +3946,11 @@ translate_body(struct air_ctx *c)
          }
       }
 
-      /* Where the phi stores of this block's successors go. A nop marks the
-       * spot: without it, a block whose only instruction is its terminator
-       * leaves the cursor at the end of the block, and a store put there
-       * lands after the jump -- which NIR asserts on. vtn marks its blocks
-       * the same way (vtn_cfg.c's end_nop).
-       */
       nir_instr *end = &nir_nop(&c->b)->instr;
       nir_cursor at_end = nir_after_instr(end);
       _mesa_hash_table_insert(c->phi_cursors, blk,
                               ralloc_memdup(c->mem_ctx, &at_end, sizeof(at_end)));
+      visited[bi] = true;
 
       const struct air_inst *term = blk->insts[blk->num_insts - 1];
       switch (term->op) {
@@ -3602,41 +3961,62 @@ translate_body(struct air_ctx *c)
          break;
       case AIR_OP_BR:
          if (term->num_targets == 1) {
+            const_succ[bi] = term->targets[0];
+            live[term->targets[0]->index] = true;
             nir_goto(&c->b, nir_block_of(c, term->targets[0]));
          } else {
             nir_def *cond = air_get_ssa(c, term->operands[0]);
             if (!cond)
                return false;
-            if (term->targets[0] == term->targets[1])
+            if (term->targets[0] == term->targets[1]) {
+               const_succ[bi] = term->targets[0];
+               live[term->targets[0]->index] = true;
                nir_goto(&c->b, nir_block_of(c, term->targets[0]));
-            else
+            } else if (nir_src_is_const(nir_src_for_ssa(cond))) {
+               const struct air_block *dst =
+                  term->targets[nir_src_as_bool(nir_src_for_ssa(cond)) ? 0 : 1];
+               const_succ[bi] = dst;
+               live[dst->index] = true;
+               nir_goto(&c->b, nir_block_of(c, dst));
+            } else {
+               live[term->targets[0]->index] = true;
+               live[term->targets[1]->index] = true;
                nir_goto_if(&c->b, nir_block_of(c, term->targets[0]), cond,
                            nir_block_of(c, term->targets[1]));
+            }
          }
          break;
       case AIR_OP_SWITCH: {
-         /* NIR has no switch, so the cases become a chain of nir_goto_if:
-          * each test gets its own block, and the last one falls to the
-          * default. nir_lower_goto_ifs structures the result like every other
-          * branch this translator emits.
-          *
-          * What makes the chain safe is where the phi stores already are: all
-          * of this block's successors' stores sit at phi_cursors[blk], above
-          * the chain, and each successor's phis have registers of their own --
-          * so storing on an edge the chain does not take writes a register
-          * that the block actually entered never reads. That is the same
-          * property the conditional br above relies on, and the reason a
-          * switch needs no per-edge bookkeeping.
-          */
          nir_def *cond = air_get_ssa(c, term->operands[0]);
          if (!cond)
             return false;
-         nir_block *deflt = nir_block_of(c, term->targets[0]);
          unsigned n = term->num_targets - 1;
+         if (nir_src_is_const(nir_src_for_ssa(cond))) {
+            uint64_t cbits = nir_src_as_uint(nir_src_for_ssa(cond));
+            uint64_t mask = cond->bit_size >= 64 ? ~0ull : (1ull << cond->bit_size) - 1;
+            const struct air_block *dst = term->targets[0];
+            for (unsigned k = 0; k < n; k++) {
+               nir_def *val = air_get_ssa(c, term->operands[1 + k]);
+               if (!val)
+                  return false;
+               if (nir_src_is_const(nir_src_for_ssa(val)) &&
+                   ((nir_src_as_uint(nir_src_for_ssa(val)) ^ cbits) & mask) == 0) {
+                  dst = term->targets[1 + k];
+                  break;
+               }
+            }
+            const_succ[bi] = dst;
+            live[dst->index] = true;
+            nir_goto(&c->b, nir_block_of(c, dst));
+            break;
+         }
+         live[term->targets[0]->index] = true;
+         nir_block *deflt = nir_block_of(c, term->targets[0]);
          for (unsigned k = 0; k < n; k++) {
             nir_def *val = air_get_ssa(c, term->operands[1 + k]);
             if (!val)
                return false;
+            live[term->targets[1 + k]->index] = true;
             nir_block *dest = nir_block_of(c, term->targets[1 + k]);
             bool last = k + 1 == n;
             nir_block *next = deflt;
@@ -3645,10 +4025,6 @@ translate_body(struct air_ctx *c)
                exec_list_push_tail(&c->b.impl->body, &next->cf_node.node);
                next->cf_node.parent = &c->b.impl->cf_node;
             }
-            /* a last case that goes where the default goes is not a branch at
-             * all, and nir_goto_if with one block on both sides is what the
-             * conditional br above refuses for the same reason
-             */
             if (dest == next)
                nir_goto(&c->b, dest);
             else
@@ -3670,6 +4046,8 @@ translate_body(struct air_ctx *c)
 
    /* the phi stores, now that every value exists */
    for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+      if (!live[bi])
+         continue;
       const struct air_block *blk = &f->blocks[bi];
       for (unsigned i = 0; i < blk->num_insts; i++) {
          const struct air_inst *in = blk->insts[i];
@@ -3681,7 +4059,10 @@ translate_body(struct air_ctx *c)
          bool is_ptr_phi = in->base.type->kind == AIR_TYPE_POINTER;
          struct air_val *phi_val = is_ptr_phi ? air_get(c, &in->base) : NULL;
          for (unsigned k = 0; k < in->num_operands; k++) {
-            struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
+            const struct air_block *pred = in->targets[k];
+            if (!phi_edge_may_be_live(pred, blk, reachable, visited, live, const_succ))
+               continue;
+            struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, pred);
             if (!ce)
                continue; /* an edge from a block the entry cannot reach */
             c->b.cursor = *(nir_cursor *)ce->data;
@@ -3771,6 +4152,87 @@ air_decode_sampler_state(uint64_t w)
    return s;
 }
 
+static bool
+air_const_sampler_words(const struct air_value *v, uint64_t *w0, uint64_t *w1)
+{
+   *w0 = *w1 = 0;
+   if (air_const_uint(v, w0))
+      return true;
+   const struct air_constant *k = air_value_as_constant(v);
+   if (!k)
+      return false;
+   if (k->ckind == AIR_CONST_NULL)
+      return true;
+   if (k->ckind == AIR_CONST_DATA && k->num_elems >= 1) {
+      *w0 = k->data[0];
+      if (k->num_elems >= 2)
+         *w1 = k->data[1];
+      return true;
+   }
+   if (k->ckind == AIR_CONST_AGGREGATE && k->num_elems >= 1) {
+      if (!air_const_uint(k->elems[0], w0))
+         return false;
+      if (k->num_elems >= 2 && !air_const_uint(k->elems[1], w1))
+         return false;
+      return true;
+   }
+   return false;
+}
+
+static void
+write_const_bytes(const struct air_module *m, const struct air_value *v,
+                  uint8_t *dst, size_t max_bytes)
+{
+   if (!v || !max_bytes)
+      return;
+   const struct air_constant *k = air_value_as_constant(v);
+   if (!k || k->ckind == AIR_CONST_NULL || k->ckind == AIR_CONST_UNDEF ||
+       k->ckind == AIR_CONST_POISON)
+      return;
+   const struct air_type *t = v->type;
+   if (k->ckind == AIR_CONST_INT || k->ckind == AIR_CONST_FLOAT) {
+      unsigned bits = air_type_bit_size(air_type_scalar(t));
+      unsigned nb = MAX2(bits / 8, 1);
+      uint64_t raw = bits == 1 ? (k->u & 1) : k->u;
+      if (nb <= max_bytes)
+         memcpy(dst, &raw, nb);
+      return;
+   }
+   if (k->ckind == AIR_CONST_DATA) {
+      const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? NULL : t->elem;
+      if (!et)
+         return;
+      unsigned stride = t->kind == AIR_TYPE_ARRAY
+                           ? air_type_alloc_size(m, et)
+                           : MAX2(air_type_bit_size(et) / 8, 1);
+      unsigned nb = MAX2(air_type_bit_size(et) / 8, 1);
+      for (unsigned i = 0; i < k->num_elems; i++) {
+         size_t off = (size_t)i * stride;
+         if (off + nb <= max_bytes)
+            memcpy(dst + off, &k->data[i], nb);
+      }
+      return;
+   }
+   if (k->ckind == AIR_CONST_AGGREGATE) {
+      for (unsigned i = 0; i < k->num_elems; i++) {
+         size_t off = 0;
+         if (t->kind == AIR_TYPE_STRUCT) {
+            if (i >= t->num_members)
+               break;
+            off = air_struct_member_offset(m, t, i);
+         } else if (t->kind == AIR_TYPE_ARRAY) {
+            off = (size_t)i * air_type_alloc_size(m, t->elem);
+         } else if (t->kind == AIR_TYPE_VECTOR) {
+            off = (size_t)i * MAX2(air_type_bit_size(t->elem) / 8, 1);
+         } else {
+            break;
+         }
+         if (off < max_bytes)
+            write_const_bytes(m, k->elems[i], dst + off, max_bytes - off);
+      }
+   }
+}
+
 static void
 plan_globals(struct air_ctx *c)
 {
@@ -3799,38 +4261,10 @@ plan_globals(struct air_ctx *c)
          pl->class = AIR_PTR_FUNCTION_CONSTANT;
          pl->binding = idx;
       } else if (!strncmp(name, "__air_sampler_state", 19)) {
-         /* A sampler the shader declares itself. It needs a real index, not a
-          * sentinel: the Adreno's texture instruction holds the sampler in a
-          * four-bit field, and ~0u there asserts in ir3's encoder. The index
-          * goes after the API's samplers, and the runtime creates the sampler
-          * from the state word (docs/air.md section 7.7).
+         /* Deferred to plan_inline_samplers after API and argument-buffer
+          * samplers have claimed their indices.
           */
-         unsigned next = 0;
-         for (unsigned k = 0; k < c->info->num_resources; k++)
-            if (c->info->resources[k].kind == AIR_RESOURCE_SAMPLER)
-               next = MAX2(next, c->info->resources[k].index + 1);
-         pl->class = AIR_PTR_SAMPLER;
-         pl->binding = next;
-
-         uint64_t word = 0;
-         if (g->init && !air_const_uint(g->init, &word)) {
-            air_error(c, "interface: an inline sampler whose state is not a constant");
-            return;
-         }
-         struct air_shader_info *info = c->info;
-         info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
-                                    info->num_resources + 1);
-         info->resources[info->num_resources++] = (struct air_resource) {
-            .kind = AIR_RESOURCE_SAMPLER, .index = next, .read = true,
-            .param = ~0u, .name = name,
-            .inline_sampler = true, .sampler_state = word,
-            .sampler = air_decode_sampler_state(word),
-            /* not through add_resource, so the "no group" value has to be
-             * written here: a zeroed field would read as group 0, and a zeroed
-             * argbuf_set as "member 0 of the set at Metal index 0" */
-            .raster_order_group = -1,
-            .argbuf_set = ~0u, .argbuf_id = ~0u,
-         };
+         pl->skip = true;
       } else if (g->addrspace == 3) {
          /* a static threadgroup array */
          unsigned align = MAX2(g->align, air_type_abi_align(c->m, g->value_type));
@@ -3839,10 +4273,26 @@ plan_globals(struct air_ctx *c)
          pl->offset = c->shared_size;
          pl->has_offset = true;
          c->shared_size += air_type_alloc_size(c->m, g->value_type);
-      } else {
-         /* a program-scope variable: private to the invocation, written by
-          * the static initializers below
+      } else if (g->addrspace == 2) {
+         /* A module-scope constant or function-constant-derived global in
+          * address space 2: initialized from g->init and updated in place by
+          * air.static_init before translate_body runs.
           */
+         unsigned align = MAX2(g->align, air_type_abi_align(c->m, g->value_type));
+         unsigned off = ALIGN_POT(c->nir->constant_data_size, MAX2(align, 1));
+         unsigned sz = air_type_alloc_size(c->m, g->value_type);
+         c->nir->constant_data_size = off + sz;
+         c->nir->constant_data = reralloc_size(c->nir, c->nir->constant_data,
+                                               MAX2(c->nir->constant_data_size, 1));
+         memset((uint8_t *)c->nir->constant_data + off, 0, sz);
+         if (g->init)
+            write_const_bytes(c->m, g->init,
+                              (uint8_t *)c->nir->constant_data + off, sz);
+         pl->class = AIR_PTR_CONSTANT_DATA;
+         pl->offset = off;
+         pl->has_offset = true;
+      } else {
+         /* a private program-scope variable */
          unsigned align = MAX2(g->align, air_type_abi_align(c->m, g->value_type));
          c->scratch_size = ALIGN_POT(c->scratch_size, MAX2(align, 1));
          pl->class = AIR_PTR_SCRATCH;
@@ -3853,12 +4303,52 @@ plan_globals(struct air_ctx *c)
    }
 }
 
-/* Build the globals as values of the function being translated now. Called for
- * the entry point and again for every callee, because the byte offset is an
- * nir_def and a def belongs to one impl: handing a callee the entry point's
- * defs is what crashed nir_repair_ssa. Module-level constants need no such
- * care -- air_get materialises one on demand in whatever builder asks.
- */
+static void
+plan_inline_samplers(struct air_ctx *c)
+{
+   for (unsigned i = 0; i < c->m->num_globals; i++) {
+      struct air_global_plan *pl = &c->global_plan[i];
+      const struct air_global *g = c->m->globals[i];
+      const char *name = g->base.name ? g->base.name : "";
+      if (g->externally_initialized || strncmp(name, "__air_sampler_state", 19))
+         continue;
+
+      unsigned next = 0;
+      for (unsigned k = 0; k < c->info->num_resources; k++)
+         if (c->info->resources[k].kind == AIR_RESOURCE_SAMPLER)
+            next = MAX2(next, c->info->resources[k].index + 1);
+      pl->skip = false;
+      pl->class = AIR_PTR_SAMPLER;
+      pl->binding = next;
+
+      uint64_t word = 0, word1 = 0;
+      if (g->init && !air_const_sampler_words(g->init, &word, &word1)) {
+         air_error(c, "interface: an inline sampler whose state is not a constant");
+         return;
+      }
+      if (word1 & 0xffffu)
+         air_note(c, "%s: inline sampler LOD bias 0x%04x ignored",
+                  name, (unsigned)(word1 & 0xffffu));
+      struct air_shader_info *info = c->info;
+      info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
+                                 info->num_resources + 1);
+      info->resources[info->num_resources++] = (struct air_resource) {
+         .kind = AIR_RESOURCE_SAMPLER, .index = next, .read = true,
+         .param = ~0u, .name = name,
+         .inline_sampler = true, .sampler_state = word,
+         .sampler = air_decode_sampler_state(word),
+         .raster_order_group = -1,
+         .argbuf_set = ~0u, .argbuf_id = ~0u,
+      };
+      struct air_ptr p = {
+         .pointee = g->value_type,
+         .class = AIR_PTR_SAMPLER,
+         .binding = next,
+      };
+      air_set(c, &g->base, air_val_ptr(c, p));
+   }
+}
+
 static void
 materialise_globals(struct air_ctx *c)
 {
@@ -3877,10 +4367,6 @@ materialise_globals(struct air_ctx *c)
    }
 }
 
-/* The functions of @llvm.global_ctors, inlined at the top of the entry point:
- * this is where a function constant turns into the program-scope variable the
- * body reads (AV1SW computes kPixelShift from kBitDepth that way).
- */
 static void
 run_static_initializers(struct air_ctx *c)
 {
@@ -3892,36 +4378,31 @@ run_static_initializers(struct air_ctx *c)
          air_error(c, "interface: a static initializer with arguments");
          return;
       }
-      if (f->num_blocks != 1) {
-         /* A static initializer with branches cannot be translated in place:
-          * the CFG walk owns the impl's start block, so running it a second
-          * time in the same impl would map two AIR blocks onto it. It becomes
-          * a nir_function instead and the entry point calls it, which is the
-          * machinery a call of another function in the module already uses,
-          * and nir_inline_functions folds it back in afterwards. The globals
-          * it writes are at the offsets plan_globals decided, which is one
-          * plan for the whole module, so the callee's stores and the entry
-          * point's loads reach the same scratch.
-          *
-          * These are the GL-on-Metal fragment shaders, whose initializer
-          * decides 58 function constants and has a switch in it -- which is
-          * also why this could not be reached before the reader learnt to read
-          * one.
-          */
-         nir_function *fn = translate_callee(c, f, NULL, NULL);
-         if (!fn)
-            return;   /* translate_callee has said why */
-         nir_builder_instr_insert(&c->b, &nir_call_instr_create(c->nir, fn)->instr);
-         continue;
+      c->in_static_init = true;
+      nir_function *fn = translate_callee(c, f, NULL, NULL);
+      c->in_static_init = false;
+      if (!fn)
+         return;
+      bool has_side_effects = false;
+      nir_foreach_block(blk, fn->impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_call) {
+               has_side_effects = true;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+               if (op == nir_intrinsic_store_scratch ||
+                   op == nir_intrinsic_store_ssbo ||
+                   op == nir_intrinsic_store_shared)
+                  has_side_effects = true;
+            }
+         }
       }
-      /* its instructions, in place, without its ret */
-      const struct air_block *blk = &f->blocks[0];
-      for (unsigned k = 0; k < blk->num_insts; k++) {
-         const struct air_inst *in = blk->insts[k];
-         if (in->op == AIR_OP_RET)
-            continue;
-         if (!translate_instruction(c, in))
-            return;
+      if (has_side_effects) {
+         nir_builder_instr_insert(&c->b, &nir_call_instr_create(c->nir, fn)->instr);
+      } else {
+         _mesa_hash_table_remove_key(c->fns, f);
+         _mesa_hash_table_remove_key(c->fns, fn);
+         exec_node_remove(&fn->node);
       }
    }
 }
@@ -4005,6 +4486,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    c.nir->info.name = ralloc_strdup(c.nir, fn->base.name ? fn->base.name : "air");
    c.nir->info.internal = false;
    c.fns = _mesa_pointer_hash_table_create(ctx);
+   c.spec_fns = _mesa_hash_table_create(ctx, callee_spec_hash, callee_spec_equal);
    nir_function *main = nir_function_create(c.nir, "main");
    main->is_entrypoint = true;
    c.b = nir_builder_at(nir_before_impl(nir_function_impl_create(main)));
@@ -4022,6 +4504,17 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    c.info->stage = stage;
    c.info->entry_point = fn->base.name;
 
+   /* Plan module globals and evaluate air.static_init into nir->constant_data
+    * BEFORE translating outputs and inputs, because Apple's UberShader gates
+    * interface varyings, textures and render targets via @__metal_implicit_fc_pred_*
+    * globals written by air.static_init from supplied function constants.
+    */
+   plan_globals(&c);
+   if (!c.error[0])
+      materialise_globals(&c);
+   if (!c.error[0])
+      run_static_initializers(&c);
+
    /* the outputs: fields of the returned struct, in order. A wrapped library
     * function has none of this: its result is a value the wrapper stores to a
     * buffer, not a shader output, and its own metadata uses air.visible_input
@@ -4036,17 +4529,19 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    c.outputs = rzalloc_array(ctx, __typeof__(*c.outputs), MAX2(num_fields, 1));
 
    unsigned next_out_varying = 0, next_in_varying = 0;
-   if (out_node && out_node->num_ops != num_fields && num_fields) {
-      air_error(&c, "interface: %u outputs for %u result fields", out_node->num_ops,
-                num_fields);
-   } else {
-      for (unsigned i = 0; i < num_fields && !c.error[0]; i++) {
-         const struct air_type *ft = rt->kind == AIR_TYPE_STRUCT ? rt->members[i] : rt;
-         if (!out_node || i >= out_node->num_ops || !out_node->ops[i]) {
-            air_error(&c, "interface: result field %u has no metadata", i);
-            break;
+   if (!c.error[0]) {
+      if (out_node && out_node->num_ops != num_fields && num_fields) {
+         air_error(&c, "interface: %u outputs for %u result fields", out_node->num_ops,
+                   num_fields);
+      } else {
+         for (unsigned i = 0; i < num_fields && !c.error[0]; i++) {
+            const struct air_type *ft = rt->kind == AIR_TYPE_STRUCT ? rt->members[i] : rt;
+            if (!out_node || i >= out_node->num_ops || !out_node->ops[i]) {
+               air_error(&c, "interface: result field %u has no metadata", i);
+               break;
+            }
+            translate_output(&c, out_node->ops[i], i, ft, &next_out_varying);
          }
-         translate_output(&c, out_node->ops[i], i, ft, &next_out_varying);
       }
    }
 
@@ -4057,14 +4552,14 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
 
    /* Now that every direct argument's Metal index is known, the members of the
     * argument buffers can be given bindings that cannot collide with them --
-    * and before plan_globals, so that a shader's own `constexpr sampler` still
-    * comes after every sampler the API binds.
+    * and before plan_inline_samplers, so that a shader's own `constexpr sampler`
+    * still comes after every sampler the API binds.
     */
    if (!c.error[0] && c.num_argbufs)
       allocate_argbuf_indices(&c);
 
    if (!c.error[0])
-      plan_globals(&c);
+      plan_inline_samplers(&c);
 
    /* A [[threadgroup(0)]] buffer argument starts past any static threadgroup
     * arrays laid out by plan_globals, aligned to 16 bytes.
@@ -4095,11 +4590,6 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       if (!c.error[0])
          nir_goto(&c.b, c.b.impl->end_block);
    } else {
-      if (!c.error[0])
-         materialise_globals(&c);
-      if (!c.error[0])
-         run_static_initializers(&c);
-
       if (!c.error[0]) {
          if (wrap) {
             const struct air_md *rn = entry->num_ops > 1 ? entry->ops[1] : NULL;

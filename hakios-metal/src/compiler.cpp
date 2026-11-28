@@ -297,6 +297,35 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
     air_to_nir_options options{};
     options.constants = constants;
     options.num_constants = numConstants;
+    std::vector<uint8_t> placeholderUbo;
+    if (known != nullptr && !known->bytes.empty()) {
+        options.known_ubo_bytes = known->bytes.data();
+        options.known_ubo_size = unsigned(known->bytes.size());
+        options.known_ubo_binding = known->binding;
+    } else if (size >= 65536) {
+        const char* nospec = getenv("HAKIOS_METAL_NOSPEC");
+        if (nospec == nullptr || nospec[0] != '1') {
+            void* imem = ralloc_context(nullptr);
+            air_shader_info iinfo{};
+            air_to_nir_options iopt = options;
+            iopt.interface_only = true;
+            const char* ierr = nullptr;
+            if (air_to_nir(imem, bitcode, size, nullptr, &iopt, ir3_get_compiler_options(theCompiler()), &iinfo, &ierr) != nullptr) {
+                for (unsigned i = 0; i < iinfo.num_resources; i++) {
+                    const air_resource& r = iinfo.resources[i];
+                    if (r.kind == AIR_RESOURCE_CONSTANT_BUFFER && r.size > 0 && r.size <= 256 &&
+                        r.type_name != nullptr && strcmp(r.type_name, "CA::OGL::Metal::FragmentShaderConfig") == 0) {
+                        placeholderUbo.assign(r.size, 0);
+                        options.known_ubo_bytes = placeholderUbo.data();
+                        options.known_ubo_size = r.size;
+                        options.known_ubo_binding = r.index;
+                        break;
+                    }
+                }
+            }
+            ralloc_free(imem);
+        }
+    }
     const char* error = nullptr;
     t.nir = air_to_nir(t.mem, bitcode, size, nullptr, &options, ir3_get_compiler_options(theCompiler()), &t.info, &error);
     if (t.nir == nullptr) return refuse(why, std::string("the front end refused it: ") + (error ? error : "no reason given"));
@@ -759,7 +788,19 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     t.shader->variants = v;
     t.shader->variant_count = 1;
     if (nir->info.stage == MESA_SHADER_FRAGMENT && needsQuadHelpers(nir)) nir->info.fs.needs_quad_helper_invocations = true;
-    if (ir3_compile_shader_nir(compiler, t.shader, v) != 0) return refuse(why, std::string("ir3 refused ") + t.name());
+    // Unspecialised uber-shaders (>1500 NIR instructions) always overflow the 48-register budget when ir3's preamble
+    // pass hoists hundreds of uniform UBO loads across every fiber; skip preamble upfront so they compile once.
+    const bool savedPreamble = compiler->has_preamble;
+    if (savedPreamble) {
+        unsigned numInstrs = 0;
+        nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(blk, impl) numInstrs += exec_list_length(&blk->instr_list);
+        }
+        if (numInstrs > 1500) compiler->has_preamble = false;
+    }
+    const int compileRc = ir3_compile_shader_nir(compiler, t.shader, v);
+    compiler->has_preamble = savedPreamble;
+    if (compileRc != 0) return refuse(why, std::string("ir3 refused ") + t.name());
     {
         std::string name = t.name();
         if (!fixPrefetchSamplers(nir, v, &name, why)) return false;
@@ -1445,7 +1486,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
             }
         }
         std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known);
-        if (with == nullptr || with->stage.k.pvtmemSize == 0 || !theCompilerLocked()->has_preamble) {
+        if (with == nullptr || with->stage.k.pvtmemSize == 0 || !theCompilerLocked()->has_preamble || with->words.size() > 2048) {
             chosen = std::move(with);
         } else {
             theCompilerLocked()->has_preamble = false;

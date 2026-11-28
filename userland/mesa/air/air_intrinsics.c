@@ -402,6 +402,34 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       NEED(2);
       r = is_float ? nir_fmax(&c->b, a[0], a[1])
                    : (is_signed ? nir_imax(&c->b, a[0], a[1]) : nir_umax(&c->b, a[0], a[1]));
+   } else if (!strcmp(op, "fast_fmin3") || !strcmp(op, "fmin3") || !strcmp(op, "min3")) {
+      NEED(3);
+      if (is_float)
+         r = nir_fmin(&c->b, nir_fmin(&c->b, a[0], a[1]), a[2]);
+      else if (is_signed)
+         r = nir_imin(&c->b, nir_imin(&c->b, a[0], a[1]), a[2]);
+      else
+         r = nir_umin(&c->b, nir_umin(&c->b, a[0], a[1]), a[2]);
+   } else if (!strcmp(op, "fast_fmax3") || !strcmp(op, "fmax3") || !strcmp(op, "max3")) {
+      NEED(3);
+      if (is_float)
+         r = nir_fmax(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]);
+      else if (is_signed)
+         r = nir_imax(&c->b, nir_imax(&c->b, a[0], a[1]), a[2]);
+      else
+         r = nir_umax(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]);
+   } else if (!strcmp(op, "fast_fmed3") || !strcmp(op, "fmed3") ||
+              !strcmp(op, "fast_median3") || !strcmp(op, "median3")) {
+      NEED(3);
+      if (is_float)
+         r = nir_fmax(&c->b, nir_fmin(&c->b, a[0], a[1]),
+                      nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]));
+      else if (is_signed)
+         r = nir_imax(&c->b, nir_imin(&c->b, a[0], a[1]),
+                      nir_imin(&c->b, nir_imax(&c->b, a[0], a[1]), a[2]));
+      else
+         r = nir_umax(&c->b, nir_umin(&c->b, a[0], a[1]),
+                      nir_umin(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]));
    } else if (!strcmp(op, "fast_clamp") || !strcmp(op, "clamp")) {
       NEED(3);
       if (is_float)
@@ -579,11 +607,23 @@ null_tex_op(struct air_ctx *c, const struct air_inst *in, const struct air_name 
       return air_error(c, "intrinsic: air.%s of %u arguments",
                        n->part[0], in->num_operands - 1);
    if (!c->has_null_texture) {
+      uint32_t used = 0;
       unsigned next = 0;
       for (unsigned i = 0; i < c->info->num_resources; i++) {
          const struct air_resource *r = &c->info->resources[i];
-         if (r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE)
+         if (r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE) {
             next = MAX2(next, r->index + 1);
+            if (r->index < 32)
+               used |= 1u << r->index;
+         }
+      }
+      if (next >= 16) {
+         for (unsigned s = 0; s < 16; s++) {
+            if (!(used & (1u << s))) {
+               next = s;
+               break;
+            }
+         }
       }
       struct air_shader_info *info = c->info;
       info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
@@ -2370,6 +2410,10 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (!tex_handle(c, in, arg, AIR_PTR_SAMPLER, &samp))
          return false;
       arg++;
+   } else if (!strcmp(t.op, "read") && arg < in->num_operands &&
+              in->operands[arg]->type->kind == AIR_TYPE_POINTER) {
+      /* AIR 2.8 passes air.get_read_sampler() before the coordinate on read_*. */
+      arg++;
    }
 
    /* A depth sample, gather or read takes a scalar i32 plane/aspect selector
@@ -2758,6 +2802,11 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (!strncmp(n.part[0], "get_null_texture_", 17) ||
        !strncmp(n.part[0], "get_null_depth_", 15))
       return null_tex_op(c, in, &n);
+   if (!strcmp(n.part[0], "get_read_sampler")) {
+      struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = 0 };
+      air_set(c, &in->base, air_val_ptr(c, p));
+      return true;
+   }
    if (n.num >= 2 && !strcmp(n.part[1], "barrier") &&
        (!strcmp(n.part[0], "wg") || !strcmp(n.part[0], "simdgroup")))
       return barrier_op(c, in, !strcmp(n.part[0], "simdgroup"));

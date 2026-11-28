@@ -359,6 +359,14 @@ struct air_to_nir_options {
     * buffers, varyings, attributes) without translating its body.
     */
    bool interface_only;
+
+   /* Optional known constant buffer (e.g. CoreAnimation's 52-byte
+    * FragmentShaderConfig) folded at translation time so dead uber-shader
+    * branches and callees are pruned before NIR inlining.
+    */
+   const uint8_t *known_ubo_bytes;
+   unsigned known_ubo_size;
+   unsigned known_ubo_binding;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may

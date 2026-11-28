@@ -1394,6 +1394,7 @@ HM_REFUSES_OUT_LOUD
 	unsigned _fsConstantCount;
 	int _specBinding;
 	unsigned _specLength;
+	BOOL _specSync;
 	NSMutableDictionary *_specialised;
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device program:(hakios_metal_program *)program
@@ -3605,6 +3606,7 @@ hm_describe_function(id f)
 		hakios_metal_constant vsConstants[64], fsConstants[64];
 		unsigned vsCount = hm_function_constants(vs, vsConstants, 64), fsCount = hm_function_constants(fs, fsConstants, 64);
 
+		if (hm_metal_arg_bool("metal_nospec", NO)) setenv("HAKIOS_METAL_NOSPEC", "1", 1);
 		program = hakios_metal_program_new_bitcode_constants([vsAir bytes], [vsAir length], vsConstants, vsCount, fsAir != nil ? [fsAir bytes] : NULL,
 								     fsAir != nil ? [fsAir length] : 0,
 								     fsConstants, fsCount, format);
@@ -7874,7 +7876,8 @@ hm_spec_off(void)
 - (void)hakiosKeepFragment:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count
 {
 	_specBinding = -1;
-	if (hm_spec_off() || hakios_metal_program_stage_words(_program, 1) < 4096) return;
+	_specSync = [air length] >= 65536;
+	if (hm_spec_off() || (!_specSync && hakios_metal_program_stage_words(_program, 1) < 4096)) return;
 	for (unsigned i = 0; i < hakios_metal_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
@@ -7893,9 +7896,10 @@ hm_spec_off(void)
 
 /* the program for a draw whose fragment buffers are BUFFERS: the one compiled for what the deciding buffer holds, or
  * the pipeline's own while that one compiles (on a queue of its own: a compilation is 0.4 s on the host, and a frame
- * must not wait for it). 64 contents at most a pipeline; past them the pipeline's own. */
+ * must not wait for it). 256 contents at most a pipeline; past them the pipeline's own. */
 - (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count
 {
+	static pthread_mutex_t syncLock = PTHREAD_MUTEX_INITIALIZER;
 	static dispatch_queue_t compiling;
 	static dispatch_once_t once;
 
@@ -7907,12 +7911,49 @@ hm_spec_off(void)
 	hakios_metal_program *found = _program;
 	BOOL start = NO;
 
+	if (_specSync) {
+		pthread_mutex_lock(&syncLock);
+		@synchronized(self) {
+			id have = [_specialised objectForKey:key];
+			if ([have isKindOfClass:[NSValue class]]) {
+				found = (hakios_metal_program *)[have pointerValue];
+			} else if (have == nil && [_specialised count] < 256) {
+				[_specialised setObject:[NSNull null] forKey:key];
+				start = YES;
+			}
+		}
+		if (start) {
+			struct timespec t0, t1;
+
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			hakios_metal_program *p = hakios_metal_program_specialize(_program, [_fsAir bytes], [_fsAir length], _fsConstants, _fsConstantCount,
+										 (unsigned)_specBinding, [key bytes], [key length]);
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			if (p == NULL) {
+				hm_print("specialise: %s for its buffer %d: %s; its own program goes on\n", hakios_metal_program_name(_program), _specBinding,
+					 hakios_metal_error());
+			} else {
+				if (hm_fps_on()) {
+					hm_print("specialise: %s for %u bytes of its buffer %d: %u instruction words, not %u, in %.0f ms\n", hakios_metal_program_name(_program),
+						 _specLength, _specBinding, hakios_metal_program_stage_words(p, 1), hakios_metal_program_stage_words(_program, 1),
+						 (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
+				}
+				@synchronized(self) {
+					[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
+				}
+				found = p;
+			}
+		}
+		pthread_mutex_unlock(&syncLock);
+		return found;
+	}
+
 	@synchronized(self) {
 		id have = [_specialised objectForKey:key];
 
 		if ([have isKindOfClass:[NSValue class]]) {
 			found = (hakios_metal_program *)[have pointerValue];
-		} else if (have == nil && [_specialised count] < 64) {
+		} else if (have == nil && [_specialised count] < 256) {
 			[_specialised setObject:[NSNull null] forKey:key];
 			start = YES;
 		}

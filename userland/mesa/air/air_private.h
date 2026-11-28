@@ -145,6 +145,8 @@ struct air_ctx {
     * after it instead of each restoring the cursor to where the aggregate
     * itself will go, which put a vec before the components it reads */
    bool in_const;
+   /* set while evaluating air.static_init into nir->constant_data */
+   bool in_static_init;
 
    /* A call of another function in the module becomes a nir_call, and
     * nir_inline_functions folds it in afterwards. These two carry the state
@@ -156,6 +158,7 @@ struct air_ctx {
     * emit_return tells the two apart.
     */
    struct hash_table *fns;
+   struct hash_table *spec_fns;
    nir_deref_instr *ret_deref;
 
    /* ... and, for a callee whose return type is a STRUCT, one out-parameter per
@@ -204,6 +207,7 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       bool is_signed;         /* signed integer output */
+      bool disabled;          /* air.function_constant evaluated to false */
       nir_variable *var;
    } *outputs;
 
