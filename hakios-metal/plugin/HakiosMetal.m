@@ -1126,47 +1126,28 @@ _Static_assert((NSUInteger)MTLFeatureSet_iOS_GPUFamily1_v1 == 0 &&
  * while gating off optional Apple4 sub-features (tile shaders, imageblocks, raster order groups, programmable sample
  * positions, non-uniform threadgroup sizes) that Adreno sysmem / HakiosMetal does not execute. */
 /*
- * iPadOS 26.1: +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] calls
- * [device architecture] and asserts the result is non-nil. MTLArchitecture (iOS 17+) wraps a
- * .name string; we return "apple4" (Apple A12, GPUFamily Apple4) so the loader picks the right
- * metallib slice. The class may or may not exist at run time, so we look it up and fall back to
- * a plain NSObject with a name property.
+ * iPadOS 26.1: +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] and
+ * -[_MTLDevice architecture] call [device targetDeviceArchitecture] (nil-stub on _MTLDevice).
  */
-static id gArchitecture;
-
-/* Plain NSObject subclass that answers -name with @"apple4". */
-static id
-makeArchitectureStub(void)
-{
-	static Class stubClass;
-	if (stubClass == Nil) {
-		stubClass = objc_allocateClassPair(objc_getClass("NSObject"), "HakiosMTLArchitecture", 0);
-		if (stubClass == Nil) return nil;
-		class_addMethod(stubClass, sel_registerName("name"), imp_implementationWithBlock(^id (__unused id _self) {
-			return @"apple4";
-		}), "@@:");
-		objc_registerClassPair(stubClass);
-	}
-	return [[stubClass alloc] init];
-}
+static id gTargetDeviceArchitecture;
 
 static id
-deviceArchitecture(__unused id self, __unused SEL _cmd)
+deviceTargetDeviceArchitecture(__unused id self, __unused SEL _cmd)
 {
-	if (gArchitecture == nil) {
-		/* First try the real MTLArchitecture if it exists and has -initWithName: */
-		Class archClass = objc_getClass("MTLArchitecture");
-		if (archClass != Nil) {
-			SEL initWithName = sel_registerName("initWithName:");
-			if (class_getInstanceMethod(archClass, initWithName) != NULL) {
-				gArchitecture = ((id (*)(id, SEL, id))objc_msgSend)([archClass alloc], initWithName, @"apple4");
+	if (gTargetDeviceArchitecture == nil) {
+		Class cls = objc_getClass("MTLTargetDeviceArchitecture");
+		if (cls != Nil) {
+			id arch = [[cls alloc] init];
+			if (arch != nil) {
+				((void (*)(id, SEL, uint32_t))objc_msgSend)(arch, sel_registerName("setCpuType:"), 0x0100000cu);
+				((void (*)(id, SEL, uint32_t))objc_msgSend)(arch, sel_registerName("setSubType:"), 0x06010001u);
+				((void (*)(id, SEL, uint32_t))objc_msgSend)(arch, sel_registerName("setVersion:"), 1u);
+				((void (*)(id, SEL, uint64_t))objc_msgSend)(arch, sel_registerName("setDriverVersion:"), 1ULL);
+				gTargetDeviceArchitecture = arch;
 			}
 		}
-		/* Fallback: a stub that answers -name */
-		if (gArchitecture == nil)
-			gArchitecture = makeArchitectureStub();
 	}
-	return gArchitecture;
+	return gTargetDeviceArchitecture;
 }
 
 static BOOL
@@ -2035,7 +2016,7 @@ registerDevice(void)
 	class_addMethod(device, @selector(registryID), (IMP)deviceRegistryID, "Q@:");
 	class_addMethod(device, sel_registerName("maxBufferLength"), (IMP)deviceMaxBufferLength, "Q@:");
 	class_addMethod(device, sel_registerName("maxThreadsPerThreadgroup"), (IMP)deviceMaxThreadsPerThreadgroup, "{?=QQQ}@:");
-	class_addMethod(device, sel_registerName("architecture"), (IMP)deviceArchitecture, "@@:");
+	class_addMethod(device, sel_registerName("targetDeviceArchitecture"), (IMP)deviceTargetDeviceArchitecture, "@@:");
 	class_addMethod(device, sel_registerName("newCommandQueue"), (IMP)deviceNewQueue, "@@:");
 	class_addMethod(device, sel_registerName("newCommandQueueWithMaxCommandBufferCount:"), (IMP)deviceNewQueueMax, "@@:Q");
 	class_addMethod(device, sel_registerName("methodSignatureForSelector:"), (IMP)deviceSignature, "@@::");

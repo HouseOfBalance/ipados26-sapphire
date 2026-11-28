@@ -643,6 +643,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	io_service_t _acceleratorService;        /* the IOAcceleratorES service Metal handed us */
 	hakios_metal_device *_gpu;               /* hakios-metal's device: the kernel's HakiosGPU client */
 	struct MTLTargetDeviceArch _target;      /* answered by pointer: see -targetDeviceInfo */
+	id _targetArch;                          /* MTLTargetDeviceArchitecture: see -targetDeviceArchitecture */
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	NSString *_name;
 }
@@ -2396,6 +2397,25 @@ hm_setup_shader_cache_env(void)
 	}
 }
 
+/* iPadOS 26.1 +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] and -[_MTLDevice architecture]
+ * call -targetDeviceArchitecture (_MTLDevice's base implementation returns nil and MTLLoader aborts). Non-AGX Mach-O
+ * cpuType/subType makes _MTLBinaryArchive skip Apple A12 AGX binary slices and fall back to AIR bitcode compilation. */
+static id
+hm_make_target_device_arch(uint32_t sub, uint32_t ver)
+{
+	Class cls = objc_getClass("MTLTargetDeviceArchitecture");
+	id arch;
+
+	if (cls == Nil) return nil;
+	arch = [[cls alloc] init];
+	if (arch == nil) return nil;
+	((void (*)(id, SEL, uint32_t))objc_msgSend)(arch, sel_registerName("setCpuType:"), 0x0100000cu);
+	((void (*)(id, SEL, uint32_t))objc_msgSend)(arch, sel_registerName("setSubType:"), sub != 0 ? sub : 0x06010001u);
+	((void (*)(id, SEL, uint32_t))objc_msgSend)(arch, sel_registerName("setVersion:"), ver != 0 ? ver : 1u);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(arch, sel_registerName("setDriverVersion:"), (uint64_t)(ver != 0 ? ver : 1u));
+	return arch;
+}
+
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	/* (hakios) the window server alone is shown the device: every other client of this image's Metal (SpringBoard
@@ -2499,6 +2519,14 @@ hm_setup_shader_cache_env(void)
 				}
 				class_replaceMethod(nb, @selector(targetDeviceInfo),
 				    imp_implementationWithBlock(^const struct MTLTargetDeviceArch *(id me) { (void)me; return &target; }), "^v16@0:8");
+				{
+					static id m2vArch;
+					if (m2vArch == nil) m2vArch = hm_make_target_device_arch(0x06010001u, 1u);
+					if (m2vArch != nil) {
+						class_replaceMethod(nb, sel_registerName("targetDeviceArchitecture"),
+						    imp_implementationWithBlock(^id(id me) { (void)me; return m2vArch; }), "@16@0:8");
+					}
+				}
 			}
 			/* what it did, every 5 s: commits, passes, draws, refusals; the textures and the surfaces imported */
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -2634,6 +2662,7 @@ hm_setup_shader_cache_env(void)
 	if (_acceleratorService != IO_OBJECT_NULL) {
 		IOObjectRelease(_acceleratorService);
 	}
+	[_targetArch release];
 	[_name release];
 	[super dealloc];
 }
@@ -2765,6 +2794,17 @@ _Static_assert((NSUInteger)MTLFeatureSet_iOS_GPUFamily1_v1 == 0 &&
 	HM_ONCE("targetDeviceInfo was asked for (pipelines.%s); answered with a real struct because _MTLDevice's own "
 		"answer is a NULL its caller dereferences\n", _target.name);
 	return &_target;
+}
+
+- (id)targetDeviceArchitecture
+{
+	if (_targetArch == nil) {
+		_targetArch = hm_make_target_device_arch(_gpu != NULL ? (uint32_t)hakios_metal_gpu_id(_gpu) : 0x06010001u,
+							 _target.version);
+		HM_ONCE("targetDeviceArchitecture was asked for; answered with MTLTargetDeviceArchitecture (sub %#x ver %#x)\n",
+			_gpu != NULL ? (unsigned)hakios_metal_gpu_id(_gpu) : 0x06010001u, (unsigned)_target.version);
+	}
+	return _targetArch;
 }
 
 - (NSString *)name { return _name != nil ? _name : @"Adreno (hakios-metal; no GPU)"; }

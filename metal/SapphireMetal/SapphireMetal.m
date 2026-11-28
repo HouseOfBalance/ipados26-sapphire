@@ -810,6 +810,24 @@ gl_mode(void)
 	return &arch;
 }
 
+- (id)targetDeviceArchitecture
+{
+	static id arch;
+	if (arch == (id)0) {
+		Class cls = objc_getClass("MTLTargetDeviceArchitecture");
+		if (cls != (Class)0) {
+			arch = msg0(msg0((id)cls, "alloc"), "init");
+			if (arch != (id)0) {
+				((void (*)(id, SEL, unsigned int))objc_msgSend)(arch, sel_registerName("setCpuType:"), 0x0100000cu);
+				((void (*)(id, SEL, unsigned int))objc_msgSend)(arch, sel_registerName("setSubType:"), 0x06010001u);
+				((void (*)(id, SEL, unsigned int))objc_msgSend)(arch, sel_registerName("setVersion:"), 1u);
+				((void (*)(id, SEL, unsigned long long))objc_msgSend)(arch, sel_registerName("setDriverVersion:"), 1ULL);
+			}
+		}
+	}
+	return arch;
+}
+
 - (const void *)limits
 {
 	static const unsigned char zero_limits[4096];
