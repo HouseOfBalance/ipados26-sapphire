@@ -1125,6 +1125,39 @@ _Static_assert((NSUInteger)MTLFeatureSet_iOS_GPUFamily1_v1 == 0 &&
 /* Advertise Apple1..Apple4 (Apple A12 / iPad11,6 native family) and Common1..Common2 consistently with HakiosMetalCA.m,
  * while gating off optional Apple4 sub-features (tile shaders, imageblocks, raster order groups, programmable sample
  * positions, non-uniform threadgroup sizes) that Adreno sysmem / HakiosMetal does not execute. */
+/*
+ * iPadOS 26.1: +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] calls
+ * [device architecture] and asserts the result is non-nil. MTLArchitecture (iOS 17+) wraps a
+ * .name string; we return "apple4" (Apple A12, GPUFamily Apple4) so the loader picks the right
+ * metallib slice. The class may or may not exist at run time, so we look it up and fall back to
+ * a plain NSObject with a name property.
+ */
+static id gArchitecture;
+
+static id
+deviceArchitecture(__unused id self, __unused SEL _cmd)
+{
+	if (gArchitecture == nil) {
+		Class archClass = objc_getClass("MTLArchitecture");
+		if (archClass != Nil) {
+			/* MTLArchitecture has -initWithName: or we set the ivar directly */
+			gArchitecture = [[archClass alloc] init];
+			/* Try setting the name through KVC; if that fails, the object itself is non-nil
+			 * which is enough to pass the nil assertion. */
+			@try {
+				[gArchitecture setValue:@"apple4" forKey:@"name"];
+			} @catch (id e) {
+				(void)e;
+			}
+		}
+		if (gArchitecture == nil) {
+			/* Fallback: a dictionary that responds to .name via KVC */
+			gArchitecture = @{ @"name": @"apple4" };
+		}
+	}
+	return gArchitecture;
+}
+
 static BOOL
 deviceSupportsFamily(__unused id self, __unused SEL _cmd, NSInteger family)
 {
@@ -1991,6 +2024,7 @@ registerDevice(void)
 	class_addMethod(device, @selector(registryID), (IMP)deviceRegistryID, "Q@:");
 	class_addMethod(device, sel_registerName("maxBufferLength"), (IMP)deviceMaxBufferLength, "Q@:");
 	class_addMethod(device, sel_registerName("maxThreadsPerThreadgroup"), (IMP)deviceMaxThreadsPerThreadgroup, "{?=QQQ}@:");
+	class_addMethod(device, sel_registerName("architecture"), (IMP)deviceArchitecture, "@@:");
 	class_addMethod(device, sel_registerName("newCommandQueue"), (IMP)deviceNewQueue, "@@:");
 	class_addMethod(device, sel_registerName("newCommandQueueWithMaxCommandBufferCount:"), (IMP)deviceNewQueueMax, "@@:Q");
 	class_addMethod(device, sel_registerName("methodSignatureForSelector:"), (IMP)deviceSignature, "@@::");
