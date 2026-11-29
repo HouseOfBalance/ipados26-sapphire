@@ -2477,9 +2477,9 @@ hm_make_target_device_arch(uint32_t sub, uint32_t ver)
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	/* (hakios) only allowed processes are shown the device: others find pipeline libraries made for Apple's GPUs
-	 * with no default.metallib beside them and aborts, while without a device it takes the road it takes today.
-	 * Boot-arg metal_all=1: all processes. Allowlist: backboardd (window server), SpringBoard (UI compositor),
-	 * iconservicesagent (icon ASTC decoding). */
+	 * with no default.metallib beside them and abort, while SpringBoard using Metal breaks cross-process
+	 * MTLSharedEvent sync with backboardd (newSharedEventHandle returns nil) stalling compositor swaps.
+	 * Boot-arg metal_all=1: all processes. Allowlist: backboardd (window server), iconservicesagent (icon ASTC). */
 	{
 		static int all = -1;
 		const char *name = getprogname();
@@ -2489,7 +2489,6 @@ hm_make_target_device_arch(uint32_t sub, uint32_t ver)
 		}
 		if (!all && (name == NULL ||
 		             (strcmp(name, "backboardd") != 0 &&
-		              strcmp(name, "SpringBoard") != 0 &&
 		              strcmp(name, "iconservicesagent") != 0))) {
 			HM_ONCE("%s is not shown the device: the window server alone is (metal_all=1: every process)\n", name ? name : "?");
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
