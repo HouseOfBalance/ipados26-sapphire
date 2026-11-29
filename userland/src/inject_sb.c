@@ -333,6 +333,64 @@ hk_noop(__unused id self, __unused SEL selector)
 {
 }
 
+static id
+hk_return_nil(__unused id self, __unused SEL selector)
+{
+	return nil;
+}
+
+/*
+ * PosterBoard crash prevention (iPadOS 26.1 on sapphire):
+ *
+ * PosterBoard spawns wallpaper extension processes (CollectionsPoster, Unity2025Poster,
+ * PridePoster, EmojiPoster, GradientPoster, PhotosPosterProvider, MercuryPoster, UnityPoster)
+ * which all try to dlopen PosterUIFoundation — a framework that is not in the dyld shared
+ * cache here. Each extension crashes (SIGABRT), PosterBoard crashes, and SpringBoard crashes
+ * too because it was waiting on PosterBoard's scene connection.
+ *
+ * Fix: prevent SpringBoard from creating the PosterBoard scene at all, and prevent
+ * FBExtensionRegistrar from spawning poster-related extension processes. The lock screen
+ * renders a solid dark background instead of the wallpaper poster.
+ */
+
+static void
+posterboard_kill(void)
+{
+	IMP cs_poster, cs_wallpaper;
+
+	/*
+	 * Prevent SpringBoard from creating a PosterBoard scene controller.
+	 * CSProminentDisplayCompositeSceneController._createPosterSceneController -> nil
+	 */
+	cs_poster = replace_method("CSProminentDisplayCompositeSceneController",
+	    "_createPosterSceneController", 0, (IMP)hk_return_nil);
+
+	/*
+	 * Prevent the cover sheet wallpaper from starting a PosterBoard scene session.
+	 */
+	cs_wallpaper = replace_method("CSCoverSheetWallpaperViewController",
+	    "_startPosterBoardSceneSession", 0, (IMP)hk_noop);
+
+	/*
+	 * Also try the iPadOS 26 variant class names.
+	 */
+	if (cs_poster == NULL) {
+		cs_poster = replace_method("CSProminentDisplaySceneController",
+		    "_createPosterSceneController", 0, (IMP)hk_return_nil);
+	}
+	if (cs_poster == NULL) {
+		cs_poster = replace_method("SBCoverSheetPresentationManager",
+		    "_posterSceneController", 0, (IMP)hk_return_nil);
+	}
+	if (cs_wallpaper == NULL) {
+		cs_wallpaper = replace_method("CSWallpaperViewController",
+		    "_startPosterBoardSceneSession", 0, (IMP)hk_noop);
+	}
+
+	say("hakios: PosterBoard kill: scene=%s wallpaper=%s (lock screen shows solid background)\n",
+	    cs_poster ? "blocked" : "NOT found", cs_wallpaper ? "blocked" : "NOT found");
+}
+
 static void
 hk_mkdir_p(const char *dir)
 {
@@ -2644,6 +2702,7 @@ hakios_try_install_hooks(const char *reason, bool force_timeout)
 		    0x1c507e0fcUL, (IMP)poster_switcher_allowed);
 		original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
 		    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
+		posterboard_kill();
 		mc_setup = replace_method("MCProfileConnection", "shouldShowSetupAssistant", 0, (IMP)hk_return_no);
 		mc_cloud = replace_method("MCProfileConnection", "shouldShowCloudConfigurationUI", 0, (IMP)hk_return_no);
 		mc_ci = replace_method("MCProfileConnection", "checkIn", 0, (IMP)hk_noop);
