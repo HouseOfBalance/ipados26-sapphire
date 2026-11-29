@@ -203,3 +203,355 @@ index 2b8483a..dc5fa57 100644
  	case kAKSLockDevice:
  	case kAKSLockDeviceNow:
  		args->scalarOutputCount = 0;
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 8ed283a..9da03a2 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1787,6 +1787,156 @@ sweet_q_get_s(const arm_neon_saved_state64_t *ns, uint32_t reg, uint32_t lane)
+ 	return (int32_t)(uint32_t)(q >> (32U * lane));
+ }
+ 
++static uint16_t
++sweet_fp16_recpx(uint16_t h)
++{
++	if (sweet_fp16_isnan(h)) {
++		return 0x7E00U;
++	}
++	uint16_t sign = h & 0x8000U;
++	uint32_t exp = (h >> 10) & 0x1FU;
++	if (exp == 0) {
++		return sign | 0x7800U;
++	}
++	return (uint16_t)(sign | ((~exp & 0x1FU) << 10));
++}
++
++static uint16_t
++sweet_fp16_recpe(uint16_t a)
++{
++	return sweet_fp16_div(0x3C00U, a);
++}
++
++static uint16_t
++sweet_fp16_rsqrte(uint16_t a)
++{
++	if (sweet_fp16_isnan(a)) {
++		return 0x7E00U;
++	}
++	if ((a & 0x7FFFU) == 0) {
++		return (a & 0x8000U) | 0x7C00U;
++	}
++	if (a & 0x8000U) {
++		return 0x7E00U;
++	}
++	if (sweet_fp16_isinf(a)) {
++		return 0x0000U;
++	}
++	return sweet_fp16_div(0x3C00U, sweet_fp16_sqrt(a));
++}
++
++static uint16_t
++sweet_fp16_recps(uint16_t a, uint16_t b)
++{
++	if (sweet_fp16_isnan(a) || sweet_fp16_isnan(b)) {
++		return 0x7E00U;
++	}
++	bool ia = sweet_fp16_isinf(a), ib = sweet_fp16_isinf(b);
++	bool za = (a & 0x7FFFU) == 0, zb = (b & 0x7FFFU) == 0;
++	if ((ia && zb) || (za && ib)) {
++		return 0x4000U;
++	}
++	return sweet_fp16_fma(0x4000U, a, b, true, false);
++}
++
++static uint16_t
++sweet_fp16_rsqrts(uint16_t a, uint16_t b)
++{
++	if (sweet_fp16_isnan(a) || sweet_fp16_isnan(b)) {
++		return 0x7E00U;
++	}
++	bool ia = sweet_fp16_isinf(a), ib = sweet_fp16_isinf(b);
++	bool za = (a & 0x7FFFU) == 0, zb = (b & 0x7FFFU) == 0;
++	if ((ia && zb) || (za && ib)) {
++		return 0x3E00U;
++	}
++	uint16_t psign = ((a ^ b) & 0x8000U) ^ 0x8000U;
++	if (ia || ib) {
++		return psign | 0x7C00U;
++	}
++	__int128 sum = ((__int128)sweet_fp16_to_val24(0x4200U) << 24) -
++	    (__int128)sweet_fp16_to_val24(a) * (__int128)sweet_fp16_to_val24(b);
++	return sweet_s128_to_fp16(sum, -49, false);
++}
++
++static uint16_t
++sweet_fp16_to_i16(uint16_t h, bool is_u, uint32_t rmode, uint32_t fbits)
++{
++	if (sweet_fp16_isnan(h)) {
++		return 0U;
++	}
++	bool neg = (h & 0x8000U) != 0;
++	if (sweet_fp16_isinf(h)) {
++		return is_u ? (neg ? 0U : 0xFFFFU) : (neg ? 0x8000U : 0x7FFFU);
++	}
++	int64_t v24 = sweet_fp16_to_val24(h);
++	uint64_t mag = (uint64_t)(v24 < 0 ? -v24 : v24);
++	uint32_t sh = 24U - fbits;
++	uint64_t whole = mag >> sh;
++	uint64_t half = 1ULL << (sh - 1U);
++	uint64_t frac = mag & ((half << 1) - 1ULL);
++	bool inc = false;
++	switch (rmode) {
++	case 0: inc = (frac > half) || (frac == half && (whole & 1ULL)); break;
++	case 1: inc = !neg && (frac != 0); break;
++	case 2: inc = neg && (frac != 0); break;
++	case 3: inc = false; break;
++	case 4: inc = (frac >= half); break;
++	default: break;
++	}
++	if (inc) {
++		whole++;
++	}
++	if (is_u) {
++		if (neg || whole == 0) {
++			return 0U;
++		}
++		return whole > 0xFFFFULL ? 0xFFFFU : (uint16_t)whole;
++	}
++	if (whole == 0) {
++		return 0U;
++	}
++	if (!neg) {
++		return whole > 0x7FFFULL ? 0x7FFFU : (uint16_t)whole;
++	}
++	return whole >= 0x8000ULL ? 0x8000U : (uint16_t)(int16_t)-(int32_t)whole;
++}
++
++static uint64_t
++sweet_fp16_to_fix_gp(uint16_t h, bool is_u, bool is64, uint32_t fbits)
++{
++	if (sweet_fp16_isnan(h)) {
++		return 0ULL;
++	}
++	bool neg = (h & 0x8000U) != 0;
++	uint64_t umax = is64 ? ~0ULL : 0xFFFFFFFFULL;
++	uint64_t smax = is64 ? 0x7FFFFFFFFFFFFFFFULL : 0x7FFFFFFFULL;
++	uint64_t smin = is64 ? 0x8000000000000000ULL : 0x80000000ULL;
++	if (sweet_fp16_isinf(h)) {
++		return is_u ? (neg ? 0ULL : umax) : (neg ? smin : smax);
++	}
++	int64_t v24 = sweet_fp16_to_val24(h);
++	unsigned __int128 mag = (uint64_t)(v24 < 0 ? -v24 : v24);
++	unsigned __int128 whole = (fbits <= 24U) ? (mag >> (24U - fbits)) : (mag << (fbits - 24U));
++	if (is_u) {
++		if (neg || whole == 0) {
++			return 0ULL;
++		}
++		return whole > umax ? umax : (uint64_t)whole;
++	}
++	if (whole == 0) {
++		return 0ULL;
++	}
++	if (!neg) {
++		return whole > smax ? smax : (uint64_t)whole;
++	}
++	if (whole >= smin) {
++		return is64 ? smin : (uint64_t)(uint32_t)smin;
++	}
++	int64_t sr = -(int64_t)(uint64_t)whole;
++	return is64 ? (uint64_t)sr : (uint64_t)(uint32_t)(int32_t)sr;
++}
++
+ static bool
+ sweet_emulate_fp16_rdm(arm_saved_state_t *state, uint32_t instr)
+ {
+@@ -1977,32 +2127,62 @@ sweet_emulate_fp16_rdm(arm_saved_state_t *state, uint32_t instr)
+ 		return true;
+ 	}
+ 
+-	/* 7. ASIMDHP Vector 3-same (.4H / .8H, opcode[4:3] == 0b00) */
+-	if ((instr & 0x9F60C400U) == 0x0E400400U) {
++	/* 6b. Scalar FP16 <-> GP fixed-point conversions (SCVTF / UCVTF / FCVTZS / FCVTZU #fbits) */
++	if ((instr & 0x7FE00000U) == 0x1EC00000U) {
++		bool is64 = (instr >> 31) != 0;
++		uint32_t rmode = (instr >> 19) & 3U, opc = (instr >> 16) & 7U;
++		uint32_t scale = (instr >> 10) & 0x3FU;
++		if (!is64 && scale < 32U) {
++			return false;
++		}
++		uint32_t fbits = 64U - scale;
++		if (rmode == 0 && (opc == 2 || opc == 3)) {
++			uint64_t g = rn == 31U ? 0ULL : (uint64_t)get_saved_state_reg(state, rn);
++			__int128 v = (opc == 2) ?
++			    (is64 ? (__int128)(int64_t)g : (__int128)(int32_t)(uint32_t)g) :
++			    (is64 ? (__int128)(unsigned __int128)g : (__int128)(uint64_t)(uint32_t)g);
++			ns->v.q[rd] = (__uint128_t)sweet_s128_to_fp16(v, -(int)fbits, false);
++		} else if (rmode == 3 && (opc == 0 || opc == 1)) {
++			uint64_t out = sweet_fp16_to_fix_gp(sweet_q_get_h(ns, rn, 0), (opc & 1U) != 0, is64, fbits);
++			if (rd != 31U) {
++				set_saved_state_reg(state, rd, (register_t)out);
++			}
++		} else {
++			return false;
++		}
++		add_saved_state_pc(state, 4);
++		return true;
++	}
++
++	/* 7. ASIMDHP Vector (.4H / .8H) & Scalar (Hd) 3-same (opcode[4:3] == 0b00) */
++	if ((instr & 0x9F60C400U) == 0x0E400400U || (instr & 0xDF60C400U) == 0x5E400400U) {
++		bool is_sc = ((instr >> 28) & 1U) != 0;
+ 		uint32_t qbit = (instr >> 30) & 1U, ubit = (instr >> 29) & 1U;
+ 		uint32_t o2 = (instr >> 23) & 1U, opc = (instr >> 11) & 0x7U;
+-		uint32_t lanes = 4U << qbit, half = 2U << qbit;
++		uint32_t lanes = is_sc ? 1U : (4U << qbit), half = 2U << qbit;
+ 		__uint128_t out_q = 0;
+ 		for (uint32_t i = 0; i < lanes; i++) {
+ 			uint16_t a = sweet_q_get_h(ns, rn, i), b = sweet_q_get_h(ns, rm, i);
+ 			uint16_t c = sweet_q_get_h(ns, rd, i), r = 0;
+-			uint16_t pa = i < half ? sweet_q_get_h(ns, rn, 2U * i) : sweet_q_get_h(ns, rm, 2U * (i - half));
+-			uint16_t pb = i < half ? sweet_q_get_h(ns, rn, 2U * i + 1U) : sweet_q_get_h(ns, rm, 2U * (i - half) + 1U);
+-			if (ubit == 0 && o2 == 0 && opc == 0x01) r = sweet_fp16_fma(c, a, b, false, false);
+-			else if (ubit == 0 && o2 == 1 && opc == 0x01) r = sweet_fp16_fma(c, a, b, true, false);
+-			else if (ubit == 0 && o2 == 0 && opc == 0x02) r = sweet_fp16_add(a, b, false);
+-			else if (ubit == 0 && o2 == 1 && opc == 0x02) r = sweet_fp16_add(a, b, true);
+-			else if (ubit == 1 && o2 == 0 && opc == 0x02) r = sweet_fp16_add(pa, pb, false);
++			uint16_t pa = is_sc ? 0U : (i < half ? sweet_q_get_h(ns, rn, 2U * i) : sweet_q_get_h(ns, rm, 2U * (i - half)));
++			uint16_t pb = is_sc ? 0U : (i < half ? sweet_q_get_h(ns, rn, 2U * i + 1U) : sweet_q_get_h(ns, rm, 2U * (i - half) + 1U));
++			if (!is_sc && ubit == 0 && o2 == 0 && opc == 0x01) r = sweet_fp16_fma(c, a, b, false, false);
++			else if (!is_sc && ubit == 0 && o2 == 1 && opc == 0x01) r = sweet_fp16_fma(c, a, b, true, false);
++			else if (!is_sc && ubit == 0 && o2 == 0 && opc == 0x02) r = sweet_fp16_add(a, b, false);
++			else if (!is_sc && ubit == 0 && o2 == 1 && opc == 0x02) r = sweet_fp16_add(a, b, true);
++			else if (!is_sc && ubit == 1 && o2 == 0 && opc == 0x02) r = sweet_fp16_add(pa, pb, false);
+ 			else if (ubit == 1 && o2 == 1 && opc == 0x02) r = sweet_fp16_add(a, b, true) & 0x7FFFU;
+-			else if (ubit == 1 && o2 == 0 && opc == 0x03) r = sweet_fp16_mul(a, b, false);
++			else if (!is_sc && ubit == 1 && o2 == 0 && opc == 0x03) r = sweet_fp16_mul(a, b, false);
+ 			else if (ubit == 0 && o2 == 0 && opc == 0x03) r = sweet_fp16_mul(a, b, true);
+-			else if (ubit == 1 && o2 == 0 && opc == 0x07) r = sweet_fp16_div(a, b);
+-			else if (ubit == 0 && o2 == 0 && opc == 0x06) r = sweet_fp16_minmax(a, b, true, false);
+-			else if (ubit == 0 && o2 == 1 && opc == 0x06) r = sweet_fp16_minmax(a, b, false, false);
+-			else if (ubit == 1 && opc == 0x06) r = sweet_fp16_minmax(pa, pb, o2 == 0, false);
+-			else if (ubit == 0 && o2 == 0 && opc == 0x00) r = sweet_fp16_minmax(a, b, true, true);
+-			else if (ubit == 0 && o2 == 1 && opc == 0x00) r = sweet_fp16_minmax(a, b, false, true);
+-			else if (ubit == 1 && opc == 0x00) r = sweet_fp16_minmax(pa, pb, o2 == 0, true);
++			else if (!is_sc && ubit == 1 && o2 == 0 && opc == 0x07) r = sweet_fp16_div(a, b);
++			else if (ubit == 0 && o2 == 0 && opc == 0x07) r = sweet_fp16_recps(a, b);
++			else if (ubit == 0 && o2 == 1 && opc == 0x07) r = sweet_fp16_rsqrts(a, b);
++			else if (!is_sc && ubit == 0 && o2 == 0 && opc == 0x06) r = sweet_fp16_minmax(a, b, true, false);
++			else if (!is_sc && ubit == 0 && o2 == 1 && opc == 0x06) r = sweet_fp16_minmax(a, b, false, false);
++			else if (!is_sc && ubit == 1 && opc == 0x06) r = sweet_fp16_minmax(pa, pb, o2 == 0, false);
++			else if (!is_sc && ubit == 0 && o2 == 0 && opc == 0x00) r = sweet_fp16_minmax(a, b, true, true);
++			else if (!is_sc && ubit == 0 && o2 == 1 && opc == 0x00) r = sweet_fp16_minmax(a, b, false, true);
++			else if (!is_sc && ubit == 1 && opc == 0x00) r = sweet_fp16_minmax(pa, pb, o2 == 0, true);
+ 			else if (ubit == 0 && o2 == 0 && opc == 0x04) r = (sweet_fp16_cmp_nzcv(a, b) == 0x6U) ? 0xFFFFU : 0U;
+ 			else if (ubit == 1 && o2 == 0 && opc == 0x04) { uint32_t z = sweet_fp16_cmp_nzcv(a, b); r = (z == 0x6U || z == 0x2U) ? 0xFFFFU : 0U; }
+ 			else if (ubit == 1 && o2 == 1 && opc == 0x04) r = (sweet_fp16_cmp_nzcv(a, b) == 0x2U) ? 0xFFFFU : 0U;
+@@ -2016,13 +2196,27 @@ sweet_emulate_fp16_rdm(arm_saved_state_t *state, uint32_t instr)
+ 		return true;
+ 	}
+ 
+-	/* 8. ASIMDHP Vector by-element (.4H / .8H: FMLA, FMLS, FMUL, FMULX) */
+-	if ((instr & 0x9FC00400U) == 0x0F000000U) {
++	/* 7b. ASIMDHP Scalar pairwise (FADDP / FMAXP / FMINP / FMAXNMP / FMINNMP Hd, Vn.2H) */
++	if ((instr & 0xFF7FCC00U) == 0x5E30C800U) {
++		uint32_t o2 = (instr >> 23) & 1U, opc2 = (instr >> 12) & 3U;
++		uint16_t a = sweet_q_get_h(ns, rn, 0), b = sweet_q_get_h(ns, rn, 1), r = 0;
++		if (opc2 == 1U && o2 == 0U) r = sweet_fp16_add(a, b, false);
++		else if (opc2 == 3U) r = sweet_fp16_minmax(a, b, o2 == 0U, false);
++		else if (opc2 == 0U) r = sweet_fp16_minmax(a, b, o2 == 0U, true);
++		else return false;
++		ns->v.q[rd] = (__uint128_t)r;
++		add_saved_state_pc(state, 4);
++		return true;
++	}
++
++	/* 8. ASIMDHP Vector (.4H / .8H) & Scalar (Hd) by-element (FMLA, FMLS, FMUL, FMULX) */
++	if ((instr & 0x9FC00400U) == 0x0F000000U || (instr & 0xDFC00400U) == 0x5F000000U) {
++		bool is_sc = ((instr >> 28) & 1U) != 0;
+ 		uint32_t qbit = (instr >> 30) & 1U, ubit = (instr >> 29) & 1U;
+ 		uint32_t opc = (instr >> 12) & 0xFU;
+ 		uint32_t idx = (((instr >> 11) & 1U) << 2) | (((instr >> 21) & 1U) << 1) | ((instr >> 20) & 1U);
+ 		uint16_t b = sweet_q_get_h(ns, rm & 0xFU, idx);
+-		uint32_t lanes = 4U << qbit;
++		uint32_t lanes = is_sc ? 1U : (4U << qbit);
+ 		__uint128_t out_q = 0;
+ 		for (uint32_t i = 0; i < lanes; i++) {
+ 			uint16_t a = sweet_q_get_h(ns, rn, i), c = sweet_q_get_h(ns, rd, i), r = 0;
+@@ -2038,7 +2232,7 @@ sweet_emulate_fp16_rdm(arm_saved_state_t *state, uint32_t instr)
+ 		return true;
+ 	}
+ 
+-	/* 9. ASIMDHP Vector 2-reg misc & Vector FMOV #imm8 (.4H / .8H) */
++	/* 9. ASIMDHP Vector & Scalar 2-reg misc, Vector FMOV #imm8, and ASIMD fixed-point #fbits */
+ 	if ((instr & 0xBFF8FC00U) == 0x0F00FC00U) {
+ 		uint32_t qbit = (instr >> 30) & 1U;
+ 		uint32_t imm8 = (((instr >> 16) & 7U) << 5) | ((instr >> 5) & 0x1FU);
+@@ -2054,25 +2248,55 @@ sweet_emulate_fp16_rdm(arm_saved_state_t *state, uint32_t instr)
+ 		add_saved_state_pc(state, 4);
+ 		return true;
+ 	}
+-	if ((instr & 0x9F7E0C00U) == 0x0E780800U) {
++	if ((instr & 0x9FF0FC00U) == 0x0F10E400U || (instr & 0x9FF0FC00U) == 0x0F10FC00U ||
++	    (instr & 0xDFF0FC00U) == 0x5F10E400U || (instr & 0xDFF0FC00U) == 0x5F10FC00U) {
++		bool is_sc = ((instr >> 28) & 1U) != 0;
++		bool is_u = ((instr >> 29) & 1U) != 0;
++		bool to_int = ((instr >> 11) & 1U) != 0;
++		uint32_t qbit = (instr >> 30) & 1U;
++		uint32_t fbits = 32U - ((instr >> 16) & 0x1FU);
++		uint32_t lanes = is_sc ? 1U : (4U << qbit);
++		__uint128_t out_q = 0;
++		for (uint32_t i = 0; i < lanes; i++) {
++			uint16_t a = sweet_q_get_h(ns, rn, i);
++			uint16_t r = to_int ? sweet_fp16_to_i16(a, is_u, 3U, fbits) :
++			    sweet_s128_to_fp16(is_u ? (__int128)(uint16_t)a : (__int128)(int16_t)a, -(int)fbits, false);
++			out_q |= (__uint128_t)r << (16U * i);
++		}
++		ns->v.q[rd] = out_q;
++		add_saved_state_pc(state, 4);
++		return true;
++	}
++	if ((instr & 0x9F7E0C00U) == 0x0E780800U || (instr & 0xDF7E0C00U) == 0x5E780800U) {
++		bool is_sc = ((instr >> 28) & 1U) != 0;
+ 		uint32_t qbit = (instr >> 30) & 1U, ubit = (instr >> 29) & 1U;
+ 		uint32_t abit = (instr >> 23) & 1U, opc = (instr >> 12) & 0x1FU;
+-		uint32_t lanes = 4U << qbit;
++		uint32_t fmode = (ns->fpcr >> 22) & 3U;
++		uint32_t lanes = is_sc ? 1U : (4U << qbit);
+ 		__uint128_t out_q = 0;
+ 		for (uint32_t i = 0; i < lanes; i++) {
+ 			uint16_t a = sweet_q_get_h(ns, rn, i), r = 0;
+-			if (ubit == 0 && abit == 1 && opc == 0x0F) r = a & 0x7FFFU;
+-			else if (ubit == 1 && abit == 1 && opc == 0x0F) r = a ^ 0x8000U;
+-			else if (ubit == 1 && abit == 1 && opc == 0x1F) r = sweet_fp16_sqrt(a);
+-			else if (ubit == 0 && abit == 0 && opc == 0x1D) r = sweet_s128_to_fp16((__int128)(int16_t)a, 0, false);
+-			else if (ubit == 1 && abit == 0 && opc == 0x1D) r = sweet_s128_to_fp16((__int128)(uint16_t)a, 0, false);
+-			else if (ubit == 0 && abit == 1 && opc == 0x1B) r = (uint16_t)(int16_t)sweet_fp16_to_int(a, false, false, 3);
+-			else if (ubit == 1 && abit == 1 && opc == 0x1B) r = (uint16_t)sweet_fp16_to_int(a, true, false, 3);
+-			else if (ubit == 0 && abit == 0 && opc == 0x18) r = sweet_fp16_rint(a, 0);
+-			else if (ubit == 0 && abit == 1 && opc == 0x18) r = sweet_fp16_rint(a, 2);
+-			else if (ubit == 1 && abit == 0 && opc == 0x18) r = sweet_fp16_rint(a, 4);
+-			else if (ubit == 0 && abit == 0 && opc == 0x19) r = sweet_fp16_rint(a, 1);
+-			else if (ubit == 0 && abit == 1 && opc == 0x19) r = sweet_fp16_rint(a, 3);
++			uint32_t z0 = sweet_fp16_cmp_nzcv(a, 0U);
++			if (abit == 1 && opc == 0x0C) r = (ubit == 0 ? (z0 == 0x2U) : (z0 == 0x6U || z0 == 0x2U)) ? 0xFFFFU : 0U;
++			else if (abit == 1 && opc == 0x0D) r = (ubit == 0 ? (z0 == 0x6U) : (z0 == 0x6U || z0 == 0x8U)) ? 0xFFFFU : 0U;
++			else if (ubit == 0 && abit == 1 && opc == 0x0E) r = (z0 == 0x8U) ? 0xFFFFU : 0U;
++			else if (!is_sc && ubit == 0 && abit == 1 && opc == 0x0F) r = a & 0x7FFFU;
++			else if (!is_sc && ubit == 1 && abit == 1 && opc == 0x0F) r = a ^ 0x8000U;
++			else if (!is_sc && ubit == 1 && abit == 1 && opc == 0x1F) r = sweet_fp16_sqrt(a);
++			else if (is_sc && ubit == 0 && abit == 1 && opc == 0x1F) r = sweet_fp16_recpx(a);
++			else if (abit == 1 && opc == 0x1D) r = (ubit == 0) ? sweet_fp16_recpe(a) : sweet_fp16_rsqrte(a);
++			else if (abit == 0 && opc == 0x1D) r = sweet_s128_to_fp16(ubit ? (__int128)(uint16_t)a : (__int128)(int16_t)a, 0, false);
++			else if (abit == 0 && opc == 0x1A) r = sweet_fp16_to_i16(a, ubit != 0, 0U, 0U);
++			else if (abit == 0 && opc == 0x1B) r = sweet_fp16_to_i16(a, ubit != 0, 2U, 0U);
++			else if (abit == 0 && opc == 0x1C) r = sweet_fp16_to_i16(a, ubit != 0, 4U, 0U);
++			else if (abit == 1 && opc == 0x1A) r = sweet_fp16_to_i16(a, ubit != 0, 1U, 0U);
++			else if (abit == 1 && opc == 0x1B) r = sweet_fp16_to_i16(a, ubit != 0, 3U, 0U);
++			else if (!is_sc && ubit == 0 && abit == 0 && opc == 0x18) r = sweet_fp16_rint(a, 0);
++			else if (!is_sc && ubit == 0 && abit == 1 && opc == 0x18) r = sweet_fp16_rint(a, 2);
++			else if (!is_sc && ubit == 1 && abit == 0 && opc == 0x18) r = sweet_fp16_rint(a, 4);
++			else if (!is_sc && ubit == 0 && abit == 0 && opc == 0x19) r = sweet_fp16_rint(a, 1);
++			else if (!is_sc && ubit == 0 && abit == 1 && opc == 0x19) r = sweet_fp16_rint(a, 3);
++			else if (!is_sc && ubit == 1 && opc == 0x19) r = sweet_fp16_rint(a, fmode);
+ 			else return false;
+ 			out_q |= (__uint128_t)r << (16U * i);
+ 		}

@@ -1287,6 +1287,7 @@ class TestRootfsTweaksAndCryptex(unittest.TestCase):
         self.assertIn('PRIV_DARKBOOT', txt108)
         self.assertIn('sweet_stage_inbox', txt108)
         self.assertIn('kAKSGetConfiguration', txt108)
+        self.assertIn('sweet_fp16_recpx', txt108)
 
         with open(os.path.join(REPO_ROOT, 'userland', 'src', 'inject_sb.c'), 'r', encoding='utf-8') as f:
             inject_sb = f.read()
