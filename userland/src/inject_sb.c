@@ -1174,6 +1174,132 @@ text_of(id object)
 }
 
 /*
+ * SpringBoard sig 6 at t~170 s (boot #10): objc_exception_throw out of ___forwarding___, i.e. an
+ * "unrecognized selector" sent to an object whose class lives in the poster UI stack (heap strings:
+ * PBUIPosterWallpaperRemoteViewController, PosterUIFoundation "no such file"). The poster framework
+ * is not in the cache here, so some poster-side object answers nothing.
+ *
+ * 1. Log every uncaught NSException (name, reason, symbols, unslid return addresses) to the console.
+ * 2. Log every "unrecognized selector" (class + selector) just before it is raised.
+ * 3. For classes whose name starts with a poster prefix, answer an unknown selector with a no-op
+ *    returning 0/nil/NO (methodSignatureForSelector: + forwardInvocation: on NSObject) instead of throwing.
+ */
+extern void NSSetUncaughtExceptionHandler(void (*handler)(id exception));
+
+static id (*orig_method_signature)(id, SEL, SEL);
+static void (*orig_forward_invocation)(id, SEL, id);
+static void (*orig_does_not_recognize)(id, SEL, SEL);
+static _Atomic uint32_t g_poster_swallowed;
+
+static bool
+poster_class_name(const char *name)
+{
+	static const char *const prefixes[] = { "PBUI", "PRUI", "PRS", "PosterBoard", "PUIPoster" };
+	size_t i;
+
+	if (name == NULL) {
+		return false;
+	}
+	for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+		if (strncmp(name, prefixes[i], strlen(prefixes[i])) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+exception_log(id exception)
+{
+	id stack = exception ? SEND(id, exception, "callStackSymbols") : NULL;
+	id addrs = exception ? SEND(id, exception, "callStackReturnAddresses") : NULL;
+	unsigned long n = stack ? SEND(unsigned long, stack, "count") : 0;
+	unsigned long m = addrs ? SEND(unsigned long, addrs, "count") : 0;
+	unsigned long i;
+
+	say("hakios: EXCEPTION %s: %s\n", text_of(exception ? SEND(id, exception, "name") : NULL),
+	    text_of(exception ? SEND(id, exception, "reason") : NULL));
+	for (i = 0; i < m && i < 48; i++) {
+		id num = ((id (*)(id, SEL, unsigned long))objc_msgSend)(addrs, sel_registerName("objectAtIndex:"), i);
+		unsigned long long a = num ? SEND(unsigned long long, num, "unsignedLongLongValue") : 0;
+
+		say("hakios: EXC addr[%lu] %#llx (unslid %#llx)\n", i, a, a - (unsigned long long)slide);
+	}
+	for (i = 0; i < n && i < 48; i++) {
+		id line = ((id (*)(id, SEL, unsigned long))objc_msgSend)(stack, sel_registerName("objectAtIndex:"), i);
+
+		say("hakios: EXC sym[%lu] %s\n", i, text_of(line));
+	}
+}
+
+static id
+hk_method_signature(id self, SEL selector, SEL asked)
+{
+	id sig = orig_method_signature(self, selector, asked);
+
+	if (sig == NULL && self != NULL) {
+		const char *name = class_getName(object_getClass(self));
+
+		if (poster_class_name(name)) {
+			if (atomic_fetch_add(&g_poster_swallowed, 1) < 64) {
+				say("hakios: poster guard: -[%s %s] unknown; answering 0\n", name, sel_getName(asked));
+			}
+			sig = ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSMethodSignature"),
+			    sel_registerName("signatureWithObjCTypes:"), "q@:");
+		}
+	}
+	return sig;
+}
+
+static void
+hk_forward_invocation(id self, SEL selector, id invocation)
+{
+	if (self != NULL && invocation != NULL && poster_class_name(class_getName(object_getClass(self)))) {
+		long long zero[4] = { 0, 0, 0, 0 };
+
+		((void (*)(id, SEL, void *))objc_msgSend)(invocation, sel_registerName("setReturnValue:"), zero);
+		return;
+	}
+	orig_forward_invocation(self, selector, invocation);
+}
+
+static void
+hk_does_not_recognize(id self, SEL selector, SEL asked)
+{
+	say("hakios: UNRECOGNIZED -[%s %s]\n", self ? class_getName(object_getClass(self)) : "nil", sel_getName(asked));
+	orig_does_not_recognize(self, selector, asked);
+}
+
+static void
+poster_guard_install(void)
+{
+	unsigned int count = 0, i, shown = 0;
+	Class *list = objc_copyClassList(&count);
+
+	NSSetUncaughtExceptionHandler(exception_log);
+	orig_method_signature = (id (*)(id, SEL, SEL))replace_method("NSObject", "methodSignatureForSelector:", 0,
+	    (IMP)hk_method_signature);
+	orig_forward_invocation = (void (*)(id, SEL, id))replace_method("NSObject", "forwardInvocation:", 0,
+	    (IMP)hk_forward_invocation);
+	orig_does_not_recognize = (void (*)(id, SEL, SEL))replace_method("NSObject", "doesNotRecognizeSelector:", 0,
+	    (IMP)hk_does_not_recognize);
+	say("hakios: poster guard: sig=%s fwd=%s dnrs=%s, uncaught-exception logger on\n",
+	    orig_method_signature ? "ok" : "no", orig_forward_invocation ? "ok" : "no",
+	    orig_does_not_recognize ? "ok" : "no");
+
+	/* which poster-ish classes does this SpringBoard actually have? (true names, for the next hook) */
+	for (i = 0; list != NULL && i < count && shown < 80; i++) {
+		const char *name = class_getName(list[i]);
+
+		if (poster_class_name(name) || strstr(name, "PosterWallpaper") != NULL) {
+			say("hakios: poster class %s\n", name);
+			shown++;
+		}
+	}
+	free(list);
+}
+
+/*
  * Boot-arg wallpaper_cache=1: the window that shows the wallpaper rasterized by the window server (CALayer's
  * shouldRasterize), drawn from one texture instead of composed again every frame. iOS 16's Collections poster is
  * eight to twelve full-screen layers blended together (textures of 1271 x 1823, 1326 x 1326, 1326 x 1160, ...), 1.5 to
@@ -2702,6 +2828,7 @@ hakios_try_install_hooks(const char *reason, bool force_timeout)
 		    0x1c507e0fcUL, (IMP)poster_switcher_allowed);
 		original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
 		    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
+		poster_guard_install();
 		posterboard_kill();
 		mc_setup = replace_method("MCProfileConnection", "shouldShowSetupAssistant", 0, (IMP)hk_return_no);
 		mc_cloud = replace_method("MCProfileConnection", "shouldShowCloudConfigurationUI", 0, (IMP)hk_return_no);
