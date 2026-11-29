@@ -110,7 +110,8 @@ load_bridge(void)
 		bridge = dlopen("/redwood/lib/libredwood-gl.dylib", RTLD_NOW);
 	}
 	if (access(NO_TWEAKS, F_OK) != 0 && access(TWEAK_LOADER, F_OK) == 0) {
-		if (strstr(program, "/SpringBoard.app/SpringBoard") != NULL && access(MOBILE_SAFETY, F_OK) == 0) {
+		if (strstr(program, "/SpringBoard.app/SpringBoard") != NULL &&
+		    access("/var/jb/var/sapphire-safemode", F_OK) == 0 && access(MOBILE_SAFETY, F_OK) == 0) {
 			safety = dlopen(MOBILE_SAFETY, RTLD_NOW);
 		}
 		in_tweak_loader = 1;

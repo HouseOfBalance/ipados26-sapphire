@@ -17,8 +17,10 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdbool.h>
@@ -379,8 +381,354 @@ static void handle_client(int fd) {
     }
 }
 
+static void mkdir_p_mobile(const char *dir) {
+    char tmp[512];
+    size_t len = strlen(dir);
+    if (len == 0 || len >= sizeof(tmp)) return;
+    memcpy(tmp, dir, len + 1);
+    for (char *p = tmp + 1; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) == 0) {
+                (void)chown(tmp, 501, 501);
+                (void)chmod(tmp, 0755);
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) == 0) {
+        (void)chown(tmp, 501, 501);
+    }
+    (void)chmod(tmp, 0755);
+    (void)chown(tmp, 501, 501);
+}
+
+static void write_mc_meta_root(const char *dir, const char *build) {
+    char path[640], xml[512];
+    struct stat st;
+    mkdir_p_mobile(dir);
+    snprintf(path, sizeof(path), "%s/MCMeta.plist", dir);
+    if (stat(path, &st) == 0 && st.st_size > 32) {
+        (void)chown(path, 501, 501);
+        (void)chmod(path, 0644);
+        return;
+    }
+    int n = snprintf(xml, sizeof(xml),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "\t<key>LastMigratedBuild</key>\n"
+        "\t<string>%s</string>\n"
+        "\t<key>LastMDMMigratedBuild</key>\n"
+        "\t<string>%s</string>\n"
+        "</dict>\n"
+        "</plist>\n", build, build);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        write_all(fd, xml, (size_t)n);
+        close(fd);
+        (void)chown(path, 501, 501);
+        (void)chmod(path, 0644);
+    }
+}
+
+static bool file_has_substr(const char *path, const char *needle) {
+    char buf[8192];
+    size_t nlen = strlen(needle);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    ssize_t r = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (r <= 0 || (size_t)r < nlen) return false;
+    for (size_t i = 0; i + nlen <= (size_t)r; i++) {
+        if (memcmp(buf + i, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static void seed_mc_meta_everywhere(void) {
+    char build[32] = "23B85";
+    size_t bsz = sizeof(build) - 1;
+    (void)sysctlbyname("kern.osversion", build, &bsz, NULL, 0);
+
+    static const char *const kFixedDirs[] = {
+        "/private/var/mobile/Library/ConfigurationProfiles",
+        "/private/var/mobile/Library/ConfigurationProfiles/UserSettings",
+        "/private/var/mobile/Library/ConfigurationProfiles/PublicInfo",
+        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles",
+        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/UserSettings",
+        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/PublicInfo",
+        NULL
+    };
+    for (int i = 0; kFixedDirs[i]; i++) {
+        write_mc_meta_root(kFixedDirs[i], build);
+    }
+
+    DIR *d = opendir("/private/var/containers/Shared/SystemGroup");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char meta[512], cp[512], us[560], pi[560];
+            struct stat st;
+            snprintf(meta, sizeof(meta),
+                "/private/var/containers/Shared/SystemGroup/%s/.com.apple.mobile_container_manager.metadata.plist",
+                de->d_name);
+            snprintf(cp, sizeof(cp),
+                "/private/var/containers/Shared/SystemGroup/%s/Library/ConfigurationProfiles",
+                de->d_name);
+            if (strcmp(de->d_name, "systemgroup.com.apple.configurationprofiles") != 0 &&
+                stat(cp, &st) != 0 &&
+                !file_has_substr(meta, "configurationprofiles")) {
+                continue;
+            }
+            snprintf(us, sizeof(us), "%s/UserSettings", cp);
+            snprintf(pi, sizeof(pi), "%s/PublicInfo", cp);
+            write_mc_meta_root(cp, build);
+            write_mc_meta_root(us, build);
+            write_mc_meta_root(pi, build);
+        }
+        closedir(d);
+    }
+}
+
+static void rm_tree_contents(const char *dir, int depth) {
+    if (depth > 6) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char child[768];
+        snprintf(child, sizeof(child), "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (lstat(child, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            rm_tree_contents(child, depth + 1);
+            (void)rmdir(child);
+        } else {
+            (void)unlink(child);
+        }
+    }
+    closedir(d);
+}
+
+static void purge_stale_icon_caches_once(void) {
+    const char *marker = "/private/var/db/.hakios-iconcache-v3";
+    struct stat st;
+    if (stat(marker, &st) == 0) return;
+
+    rm_tree_contents("/private/var/mobile/Library/Caches/com.apple.IconsCache", 0);
+
+    const char *roots[] = {
+        "/private/var/containers/Shared/SystemGroup",
+        "/private/var/containers/Data/System",
+        NULL
+    };
+    for (int r = 0; roots[r]; r++) {
+        DIR *d = opendir(roots[r]);
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char c1[640], c2[640];
+            snprintf(c1, sizeof(c1), "%s/%s/Library/Caches/com.apple.IconsCache", roots[r], de->d_name);
+            snprintf(c2, sizeof(c2), "%s/%s/Library/Caches/com.apple.iconservices.store", roots[r], de->d_name);
+            rm_tree_contents(c1, 0);
+            rm_tree_contents(c2, 0);
+        }
+        closedir(d);
+    }
+
+    int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        write_all(fd, "v3\n", 3);
+        close(fd);
+    }
+    kill_by_name("iconservicesagent");
+}
+
+static void copy_if_present(const char *src, const char *dst) {
+    int in_fd = open(src, O_RDONLY);
+    if (in_fd < 0) return;
+    struct stat st;
+    if (fstat(in_fd, &st) != 0 || st.st_size <= 0) {
+        close(in_fd);
+        return;
+    }
+    struct stat dst_st;
+    if (stat(dst, &dst_st) == 0 && dst_st.st_size == st.st_size) {
+        close(in_fd);
+        return;
+    }
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out_fd >= 0) {
+        char buf[16384];
+        ssize_t r;
+        while ((r = read(in_fd, buf, sizeof(buf))) > 0) {
+            write_all(out_fd, buf, (size_t)r);
+        }
+        close(out_fd);
+    }
+    close(in_fd);
+}
+
+static int pmic_spmi_read(unsigned sid, unsigned addr, uint8_t *out) {
+    uint64_t v = (1ull << 56) | ((uint64_t)sid << 48) | ((uint64_t)addr << 32);
+    if (sysctlbyname("kern.sweet_spmi", NULL, NULL, &v, sizeof(v)) != 0) return -1;
+    uint64_t r = ~0ull;
+    size_t n = sizeof(r);
+    if (sysctlbyname("kern.sweet_spmi", &r, &n, NULL, 0) != 0 || r > 0xffu) return -1;
+    *out = (uint8_t)r;
+    return 0;
+}
+
+static int read_pmic_rtc_secs(uint32_t *out) {
+    uint8_t ctrl = 0;
+    if (pmic_spmi_read(0, 0x6046, &ctrl) != 0 || (ctrl & 0x80u) == 0) return -1;
+    for (int t = 0; t < 5; t++) {
+        uint8_t a[4], b[4];
+        for (int i = 0; i < 4; i++) if (pmic_spmi_read(0, 0x6048 + (unsigned)i, &a[i]) != 0) return -1;
+        for (int i = 0; i < 4; i++) if (pmic_spmi_read(0, 0x6048 + (unsigned)i, &b[i]) != 0) return -1;
+        if (memcmp(a, b, 4) == 0) {
+            *out = (uint32_t)a[0] | ((uint32_t)a[1] << 8) | ((uint32_t)a[2] << 16) | ((uint32_t)a[3] << 24);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void sync_pmic_rtc_clock(void) {
+    const long kYear2024 = 1704067200L;
+    copy_if_present("/var/tmp/rtc_offset", "/var/root/rtc_offset");
+    time_t now = time(NULL);
+    uint32_t rtc = 0;
+    if (read_pmic_rtc_secs(&rtc) != 0) return;
+
+    if (now < kYear2024) {
+        long off = 0;
+        FILE *f = fopen("/var/root/rtc_offset", "r");
+        if (!f) f = fopen("/var/tmp/rtc_offset", "r");
+        if (f) {
+            int ok = (fscanf(f, "%ld", &off) == 1);
+            fclose(f);
+            if (ok && (long)rtc + off > kYear2024) {
+                struct timeval tv = { .tv_sec = (time_t)((long)rtc + off), .tv_usec = 0 };
+                (void)settimeofday(&tv, NULL);
+            }
+        }
+    } else {
+        int fd = open("/var/root/rtc_offset.new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) {
+            char buf[64];
+            int n = snprintf(buf, sizeof(buf), "%ld\n", (long)now - (long)rtc);
+            if (n > 0) write_all(fd, buf, (size_t)n);
+            close(fd);
+            (void)rename("/var/root/rtc_offset.new", "/var/root/rtc_offset");
+        }
+    }
+}
+
+static void install_staged_bt_fw_and_defaults(void) {
+    (void)mkdir("/var/root", 0755);
+    (void)mkdir("/var/root/btfw", 0755);
+    sync_pmic_rtc_clock();
+    copy_if_present("/var/tmp/apbtfw11.tlv", "/var/root/btfw/apbtfw11.tlv");
+    copy_if_present("/var/tmp/apnv11.bin",   "/var/root/btfw/apnv11.bin");
+    copy_if_present("/var/tmp/apbtfw10.tlv", "/var/root/btfw/apbtfw10.tlv");
+    copy_if_present("/var/tmp/apnv10.bin",   "/var/root/btfw/apnv10.bin");
+
+    int one = 1;
+    (void)sysctlbyname("kern.sweet_tap_wake", NULL, NULL, &one, sizeof(one));
+    const char max_cmd[] = "max";
+    (void)sysctlbyname("kern.sweet_cpufreq", NULL, NULL, max_cmd, sizeof(max_cmd));
+}
+
+static void run_cmd_bounded(const char *bin, char *const argv[], int timeout_ms) {
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, bin, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0 || pid <= 0) return;
+
+    int elapsed = 0, st = 0;
+    while (elapsed < timeout_ms) {
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid || w < 0) return;
+        usleep(20000);
+        elapsed += 20;
+    }
+    kill(pid, SIGKILL);
+    (void)waitpid(pid, &st, 0);
+}
+
+static void quiet_crashloop_daemons_once(void) {
+    const char *lctl = access("/bin/launchctl", X_OK) == 0 ? "/bin/launchctl" :
+                       (access("/sbin/launchctl", X_OK) == 0 ? "/sbin/launchctl" : NULL);
+    if (!lctl) return;
+
+    static const char *const kNoisyJobs[] = {
+        "system/com.apple.fairplayd.A2",
+        "system/com.apple.fairplayd",
+        "system/com.apple.networking.wifip2pd",
+        "system/com.apple.wifip2pd",
+        "system/com.apple.watchdogd",
+        "system/com.apple.PerfPowerServices",
+        "system/com.apple.email.maild",
+        "system/com.apple.remotemanagementd",
+        "system/com.apple.assistantd",
+        "system/com.apple.imagent",
+        "system/com.apple.bluetoothd",
+        NULL
+    };
+    const char *marker = "/private/var/db/.hakios-quiet-daemons-v1";
+    struct stat st;
+    bool need_disable = (stat(marker, &st) != 0);
+
+    for (int i = 0; kNoisyJobs[i]; i++) {
+        if (need_disable) {
+            char *dis_argv[] = { (char *)lctl, "disable", (char *)kNoisyJobs[i], NULL };
+            run_cmd_bounded(lctl, dis_argv, 400);
+        }
+        char *out_argv[] = { (char *)lctl, "bootout", (char *)kNoisyJobs[i], NULL };
+        run_cmd_bounded(lctl, out_argv, 400);
+    }
+    if (need_disable) {
+        int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            write_all(fd, "v1\n", 3);
+            close(fd);
+        }
+    }
+}
+
+static void *boot_maint_thread(void *arg) {
+    (void)arg;
+    quiet_crashloop_daemons_once();
+    static const unsigned delays[] = { 3, 5, 7, 15 };
+    for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+        sleep(delays[i]);
+        seed_mc_meta_everywhere();
+    }
+    return NULL;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    seed_mc_meta_everywhere();
+    purge_stale_icon_caches_once();
+    install_staged_bt_fw_and_defaults();
+
+    pthread_t bg_tid;
+    if (pthread_create(&bg_tid, NULL, boot_maint_thread, NULL) == 0) {
+        pthread_detach(bg_tid);
+    }
+
     unlink(SOCK_PATH);
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv < 0) return 1;

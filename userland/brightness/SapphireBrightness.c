@@ -368,13 +368,17 @@ on_image_added(const struct mach_header *header, intptr_t slide)
 __attribute__((constructor)) static void
 sapphire_brightness_init(void)
 {
-	unsetenv("DYLD_INSERT_LIBRARIES");
+	if (getenv("DYLD_INSERT_LIBRARIES") != NULL) {
+		unsetenv("DYLD_INSERT_LIBRARIES");
+	}
 	if (strcmp(getprogname(), "backboardd") != 0) {
 		return;
 	}
 	sb_log("SapphireBrightness: loaded in backboardd (pid %d)\n", (int)getpid());
 	try_install("ctor");
-	_dyld_register_func_for_add_image(on_image_added);
+	if (!(installed_brightness && installed_cbca && installed_bk)) {
+		_dyld_register_func_for_add_image(on_image_added);
+	}
 	notify_register_dispatch(N_LUX, &lux_notify_token, dispatch_get_main_queue(), ^(int token) {
 		uint64_t state = 0;
 		if (notify_get_state(token, &state) == NOTIFY_STATUS_OK) {

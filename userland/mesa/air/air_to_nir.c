@@ -2604,6 +2604,49 @@ clone_val(struct air_ctx *c, const struct air_val *v)
    return n;
 }
 
+static bool
+select_agg_val(struct air_ctx *c, nir_def *cond, const struct air_type *t,
+               struct air_val *va, struct air_val *vb, struct air_val **out)
+{
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
+      struct air_val *agg = air_val_agg(c, n);
+      for (unsigned i = 0; i < n; i++) {
+         const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem;
+         struct air_val *ea = (va && va->kind == AIR_VAL_AGG && i < va->num_elems) ? va->elems[i] : NULL;
+         struct air_val *eb = (vb && vb->kind == AIR_VAL_AGG && i < vb->num_elems) ? vb->elems[i] : NULL;
+         if (!select_agg_val(c, cond, et, ea, eb, &agg->elems[i]))
+            return false;
+      }
+      *out = agg;
+      return true;
+   }
+   if (!va && !vb) {
+      *out = NULL;
+      return true;
+   }
+   if (t->kind == AIR_TYPE_POINTER) {
+      if (!va) { *out = vb; return true; }
+      if (!vb) { *out = va; return true; }
+      if (!val_is_pointerish(va) || !val_is_pointerish(vb))
+         return air_error(c, "instruction: an aggregate select with a non-pointer leaf");
+      if (va->kind == AIR_VAL_PTR && vb->kind == AIR_VAL_PTR && same_ptr(&va->ptr, &vb->ptr)) {
+         *out = va;
+         return true;
+      }
+      if ((va->kind == AIR_VAL_PTR && (va->ptr.class == AIR_PTR_ARGBUF || va->ptr.is_image)) ||
+          (vb->kind == AIR_VAL_PTR && (vb->ptr.class == AIR_PTR_ARGBUF || vb->ptr.is_image)))
+         return air_error(c, "instruction: a select between two different places in an aggregate");
+      *out = air_val_ptr_select(c, cond, va, vb);
+      return true;
+   }
+   unsigned comps = air_nir_components(t), bits = air_nir_bit_size(c, t);
+   nir_def *xa = (va && va->kind == AIR_VAL_SSA && va->def) ? va->def : nir_undef(&c->b, comps, bits);
+   nir_def *xb = (vb && vb->kind == AIR_VAL_SSA && vb->def) ? vb->def : nir_undef(&c->b, comps, bits);
+   *out = air_val_ssa(c, nir_bcsel(&c->b, cond, xa, xb));
+   return true;
+}
+
 /* What a value turned out to be, for a message that has to be read without the
  * module in hand. A refusal that only says "not constant" sends the reader to
  * llvm-dis to find out which of six things it was, and the three kernels that
@@ -2698,6 +2741,23 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
                                 "an argument buffer");
          }
          air_set(c, &in->base, air_val_ptr_select(c, pc, pa, pb));
+         return true;
+      }
+      if (in->base.type->kind == AIR_TYPE_STRUCT ||
+          in->base.type->kind == AIR_TYPE_ARRAY) {
+         nir_def *cond = air_get_ssa(c, in->operands[0]);
+         if (!cond)
+            return false;
+         if (cond->num_components != 1)
+            return air_error(c, "instruction: a vector select between aggregates");
+         if (nir_src_is_const(nir_src_for_ssa(cond))) {
+            air_set(c, &in->base, nir_src_as_bool(nir_src_for_ssa(cond)) ? pa : pb);
+            return true;
+         }
+         struct air_val *out = NULL;
+         if (!select_agg_val(c, cond, in->base.type, pa, pb, &out))
+            return false;
+         air_set(c, &in->base, out);
          return true;
       }
       nir_def *cond = air_get_ssa(c, in->operands[0]);
@@ -3933,6 +3993,283 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in,
    return true;
 }
 
+enum air_agg_phi_kind {
+   AIR_AGG_PHI_COMPOSITE,
+   AIR_AGG_PHI_STATIC,
+   AIR_AGG_PHI_SSA_REG,
+   AIR_AGG_PHI_PTR_OFFSET_REG,
+   AIR_AGG_PHI_PTR_TAG_REG,
+};
+
+struct air_agg_phi {
+   enum air_agg_phi_kind kind;
+   const struct air_type *type;
+   nir_def *reg;
+   struct air_ptr ptr_place;
+   unsigned num_elems;
+   struct air_agg_phi **elems;
+};
+
+static struct air_val *
+extract_agg_path(struct air_val *root, const unsigned *path, unsigned depth)
+{
+   struct air_val *cur = root;
+   for (unsigned d = 0; d < depth; d++) {
+      if (!cur || cur->kind != AIR_VAL_AGG || path[d] >= cur->num_elems)
+         return NULL;
+      cur = cur->elems[path[d]];
+   }
+   return cur;
+}
+
+static struct air_agg_phi *
+resolve_agg_phi_node(struct air_ctx *c, const struct air_inst *in,
+                     const struct air_type *t, unsigned *path, unsigned depth,
+                     const struct air_block *blk, const bool *reachable,
+                     const bool *visited, const bool *live,
+                     const struct air_block *const *const_succ,
+                     nir_builder *entry, struct air_val **out_val,
+                     bool *needs_store)
+{
+   if (depth >= 32) {
+      air_error(c, "instruction: an aggregate phi nested deeper than 32 levels");
+      return NULL;
+   }
+   struct air_agg_phi *node = rzalloc(c->mem_ctx, struct air_agg_phi);
+   node->type = t;
+
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
+      node->kind = AIR_AGG_PHI_COMPOSITE;
+      node->num_elems = n;
+      node->elems = rzalloc_array(c->mem_ctx, struct air_agg_phi *, MAX2(n, 1));
+      struct air_val *agg = air_val_agg(c, n);
+      for (unsigned i = 0; i < n; i++) {
+         const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem;
+         path[depth] = i;
+         node->elems[i] = resolve_agg_phi_node(c, in, et, path, depth + 1, blk,
+                                               reachable, visited, live,
+                                               const_succ, entry, &agg->elems[i],
+                                               needs_store);
+         if (!node->elems[i])
+            return NULL;
+      }
+      *out_val = agg;
+      return node;
+   }
+
+   if (t->kind == AIR_TYPE_POINTER) {
+      const struct air_val *first = NULL;
+      struct air_val **valid_vals =
+         rzalloc_array(c->mem_ctx, struct air_val *, MAX2(in->num_operands, 1));
+      unsigned *valid_indices =
+         rzalloc_array(c->mem_ctx, unsigned, MAX2(in->num_operands, 1));
+      unsigned n_valid = 0;
+      bool all_same = true, same_place = true, has_backedge = false;
+      bool has_image = false;
+
+      for (unsigned k = 0; k < in->num_operands; k++) {
+         const struct air_block *pred = in->targets[k];
+         if (!phi_edge_may_be_live(pred, blk, reachable, visited, live, const_succ))
+            continue;
+         if (!visited[pred->index]) {
+            has_backedge = true;
+            continue;
+         }
+         const struct air_constant *pk = air_value_as_constant(in->operands[k]);
+         if (pk && (pk->ckind == AIR_CONST_UNDEF || pk->ckind == AIR_CONST_POISON))
+            continue;
+         struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+         struct air_val *rv = e ? e->data : NULL;
+         if (!rv && pk)
+            rv = air_get(c, in->operands[k]);
+         if (!rv) {
+            has_backedge = true;
+            continue;
+         }
+         struct air_val *v = extract_agg_path(rv, path, depth);
+         if (!v)
+            continue;
+         if (!val_is_pointerish(v)) {
+            air_error(c, "instruction: a phi of structs with a non-pointer leaf");
+            return NULL;
+         }
+         valid_vals[n_valid] = v;
+         valid_indices[n_valid] = k;
+         n_valid++;
+         if (ptr_val_has_image(v))
+            has_image = true;
+         if (!ptr_val_common_place(v, &first, &all_same))
+            same_place = false;
+      }
+      if (!n_valid && !has_backedge) {
+         node->kind = AIR_AGG_PHI_STATIC;
+         *out_val = NULL;
+         return node;
+      }
+      if (!n_valid) {
+         air_error(c, "instruction: a phi of structs with no reachable pointer operand");
+         return NULL;
+      }
+      if (!has_backedge && all_same && first) {
+         node->kind = AIR_AGG_PHI_STATIC;
+         *out_val = (struct air_val *)first;
+         return node;
+      }
+      if (!has_backedge && n_valid == 1) {
+         node->kind = AIR_AGG_PHI_STATIC;
+         *out_val = valid_vals[0];
+         return node;
+      }
+      if (same_place && first && ptr_class_has_byte_offset(first->ptr.class)) {
+         node->kind = AIR_AGG_PHI_PTR_OFFSET_REG;
+         node->reg = nir_decl_reg(entry, 1, 32, 0);
+         node->ptr_place = first->ptr;
+         *needs_store = true;
+         struct air_ptr p = first->ptr;
+         p.offset = nir_load_reg(&c->b, node->reg);
+         *out_val = air_val_ptr(c, p);
+         return node;
+      }
+      if (has_backedge || has_image) {
+         air_error(c, "instruction: a phi of structs whose pointer fields name "
+                      "different places");
+         return NULL;
+      }
+      node->kind = AIR_AGG_PHI_PTR_TAG_REG;
+      node->reg = nir_decl_reg(entry, 1, 32, 0);
+      *needs_store = true;
+      nir_def *tag = nir_load_reg(&c->b, node->reg);
+      struct air_val *sel = valid_vals[n_valid - 1];
+      for (int idx = (int)n_valid - 2; idx >= 0; idx--) {
+         nir_def *eq = nir_ieq_imm(&c->b, tag, valid_indices[idx]);
+         sel = air_val_ptr_select(c, eq, valid_vals[idx], sel);
+      }
+      *out_val = sel;
+      return node;
+   }
+
+   bool has_backedge = false, all_same = true;
+   struct air_val *first_ssa = NULL;
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      const struct air_block *pred = in->targets[k];
+      if (!phi_edge_may_be_live(pred, blk, reachable, visited, live, const_succ))
+         continue;
+      if (!visited[pred->index]) {
+         has_backedge = true;
+         break;
+      }
+      const struct air_constant *pk = air_value_as_constant(in->operands[k]);
+      if (pk && (pk->ckind == AIR_CONST_UNDEF || pk->ckind == AIR_CONST_POISON))
+         continue;
+      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+      struct air_val *rv = e ? e->data : NULL;
+      if (!rv && pk)
+         rv = air_get(c, in->operands[k]);
+      if (!rv) {
+         has_backedge = true;
+         break;
+      }
+      struct air_val *lv = extract_agg_path(rv, path, depth);
+      if (!lv)
+         continue;
+      if (lv->kind != AIR_VAL_SSA || !lv->def) {
+         air_error(c, "instruction: a phi of structs with a non-SSA scalar leaf");
+         return NULL;
+      }
+      if (!first_ssa)
+         first_ssa = lv;
+      else if (first_ssa->def != lv->def)
+         all_same = false;
+   }
+   if (!has_backedge && !first_ssa) {
+      node->kind = AIR_AGG_PHI_STATIC;
+      *out_val = NULL;
+      return node;
+   }
+   if (!has_backedge && all_same && first_ssa) {
+      node->kind = AIR_AGG_PHI_STATIC;
+      *out_val = first_ssa;
+      return node;
+   }
+   node->kind = AIR_AGG_PHI_SSA_REG;
+   node->reg = nir_decl_reg(entry, air_nir_components(t), air_nir_bit_size(c, t), 0);
+   *needs_store = true;
+   *out_val = air_val_ssa(c, nir_load_reg(&c->b, node->reg));
+   return node;
+}
+
+static bool
+resolve_agg_phi(struct air_ctx *c, const struct air_inst *in,
+                const struct air_block *blk, const bool *reachable,
+                const bool *visited, const bool *live,
+                const struct air_block *const *const_succ, nir_builder *entry)
+{
+   unsigned path[32];
+   struct air_val *out_val = NULL;
+   bool needs_store = false;
+   struct air_agg_phi *root =
+      resolve_agg_phi_node(c, in, in->base.type, path, 0, blk, reachable,
+                           visited, live, const_succ, entry, &out_val,
+                           &needs_store);
+   if (!root)
+      return false;
+   if (needs_store)
+      _mesa_hash_table_insert(c->phi_regs, in, root);
+   air_set(c, &in->base, out_val);
+   return true;
+}
+
+static bool
+store_agg_phi_node(struct air_ctx *c, const struct air_agg_phi *node,
+                   struct air_val *root_pv, unsigned k, unsigned *path,
+                   unsigned depth)
+{
+   switch (node->kind) {
+   case AIR_AGG_PHI_STATIC:
+      return true;
+   case AIR_AGG_PHI_COMPOSITE:
+      for (unsigned i = 0; i < node->num_elems; i++) {
+         path[depth] = i;
+         if (!store_agg_phi_node(c, node->elems[i], root_pv, k, path, depth + 1))
+            return false;
+      }
+      return true;
+   case AIR_AGG_PHI_SSA_REG: {
+      struct air_val *lv = root_pv ? extract_agg_path(root_pv, path, depth) : NULL;
+      nir_def *val = NULL;
+      if (!lv) {
+         val = nir_undef(&c->b, air_nir_components(node->type),
+                         air_nir_bit_size(c, node->type));
+      } else if (lv->kind != AIR_VAL_SSA || !lv->def) {
+         return air_error(c, "instruction: a phi of structs with an invalid SSA leaf");
+      } else {
+         val = lv->def;
+      }
+      nir_store_reg(&c->b, val, node->reg);
+      return true;
+   }
+   case AIR_AGG_PHI_PTR_TAG_REG:
+      nir_store_reg(&c->b, nir_imm_int(&c->b, (int)k), node->reg);
+      return true;
+   case AIR_AGG_PHI_PTR_OFFSET_REG: {
+      struct air_val *lv = root_pv ? extract_agg_path(root_pv, path, depth) : NULL;
+      nir_def *val = NULL;
+      if (!lv) {
+         val = nir_undef(&c->b, 1, 32);
+      } else if (!ptr_val_matches_place(lv, &node->ptr_place)) {
+         return air_error(c, "instruction: a phi of structs whose pointer fields "
+                             "name different places");
+      } else {
+         val = ptr_val_offset(c, lv);
+      }
+      nir_store_reg(&c->b, val, node->reg);
+      return true;
+   }
+   }
+   return true;
+}
+
 static bool
 translate_body(struct air_ctx *c)
 {
@@ -3943,13 +4280,10 @@ translate_body(struct air_ctx *c)
       const struct air_block *blk = &f->blocks[bi];
       for (unsigned i = 0; i < blk->num_insts; i++) {
          const struct air_inst *in = blk->insts[i];
-         if (in->op != AIR_OP_PHI || in->base.type->kind == AIR_TYPE_POINTER)
-            continue;
-         if (in->base.type->kind == AIR_TYPE_STRUCT ||
+         if (in->op != AIR_OP_PHI || in->base.type->kind == AIR_TYPE_POINTER ||
+             in->base.type->kind == AIR_TYPE_STRUCT ||
              in->base.type->kind == AIR_TYPE_ARRAY)
-            return air_error(c, "instruction: a phi of %s, which NIR has no register for",
-                             in->base.type->kind == AIR_TYPE_STRUCT ? "a struct"
-                                                                    : "an array");
+            continue;
          nir_def *reg = nir_decl_reg(&entry, air_nir_components(in->base.type),
                                      air_nir_bit_size(c, in->base.type), 0);
          _mesa_hash_table_insert(c->phi_regs, in, reg);
@@ -3996,6 +4330,13 @@ translate_body(struct air_ctx *c)
          if (in->base.type->kind == AIR_TYPE_POINTER) {
             if (!resolve_pointer_phi(c, in, blk, reachable, visited, live,
                                      const_succ, &entry))
+               return false;
+            continue;
+         }
+         if (in->base.type->kind == AIR_TYPE_STRUCT ||
+             in->base.type->kind == AIR_TYPE_ARRAY) {
+            if (!resolve_agg_phi(c, in, blk, reachable, visited, live,
+                                 const_succ, &entry))
                return false;
             continue;
          }
@@ -4157,6 +4498,8 @@ translate_body(struct air_ctx *c)
          if (!re)
             continue; /* a phi in an unreachable block, or one resolved statically */
          bool is_ptr_phi = in->base.type->kind == AIR_TYPE_POINTER;
+         bool is_agg_phi = in->base.type->kind == AIR_TYPE_STRUCT ||
+                           in->base.type->kind == AIR_TYPE_ARRAY;
          struct air_val *phi_val = is_ptr_phi ? air_get(c, &in->base) : NULL;
          for (unsigned k = 0; k < in->num_operands; k++) {
             const struct air_block *pred = in->targets[k];
@@ -4166,6 +4509,21 @@ translate_body(struct air_ctx *c)
             if (!ce)
                continue; /* an edge from a block the entry cannot reach */
             c->b.cursor = *(nir_cursor *)ce->data;
+            if (is_agg_phi) {
+               unsigned path[32];
+               const struct air_constant *pk = air_value_as_constant(in->operands[k]);
+               struct air_val *rpv = NULL;
+               if (!(pk && (pk->ckind == AIR_CONST_UNDEF || pk->ckind == AIR_CONST_POISON))) {
+                  rpv = air_get(c, in->operands[k]);
+                  if (!rpv)
+                     return false;
+               }
+               if (!store_agg_phi_node(c, (const struct air_agg_phi *)re->data,
+                                       rpv, k, path, 0))
+                  return false;
+               *(nir_cursor *)ce->data = c->b.cursor;
+               continue;
+            }
             nir_def *val = NULL;
             if (is_ptr_phi) {
                if (phi_val && phi_val->kind == AIR_VAL_PTR_SELECT) {

@@ -37,6 +37,14 @@ DISABLED_DAEMON_SUBSTRINGS = (
     'com.apple.cryptexd',
     'com.apple.PosterBoard',
     'com.apple.MessagesBlastDoorService',
+    'com.apple.fairplayd',
+    'com.apple.networking.wifip2pd',
+    'com.apple.watchdogd',
+    'com.apple.PerfPowerServices',
+    'com.apple.email.maild',
+    'com.apple.remotemanagementd',
+    'com.apple.assistantd',
+    'com.apple.imagent',
 )
 
 

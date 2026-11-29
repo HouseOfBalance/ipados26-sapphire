@@ -1449,12 +1449,27 @@ main(int argc, char **argv)
 
 	struct qmi_cli cli;
 	if (qmi_open_loc(&cli) != 0) {
-		fprintf(stderr, "sapphire-gpsd: QMI LOC (0x10) not available\n");
-		free(nmea_buf);
-		free(json_buf);
-		free(rx_buf);
-		free(state);
-		return 1;
+		if (test_mode) {
+			fprintf(stderr, "sapphire-gpsd: QMI LOC (0x10) not available\n");
+			free(nmea_buf);
+			free(json_buf);
+			free(rx_buf);
+			free(state);
+			return 1;
+		}
+		fprintf(stderr, "sapphire-gpsd: QMI LOC (0x10) not ready (modem=0 or booting); polling every 30 s\n");
+		while (!g_stop && qmi_open_loc(&cli) != 0) {
+			for (int w = 0; w < 30 && !g_stop; w++) {
+				sleep(1);
+			}
+		}
+		if (g_stop) {
+			free(nmea_buf);
+			free(json_buf);
+			free(rx_buf);
+			free(state);
+			return 0;
+		}
 	}
 	fprintf(stderr, "sapphire-gpsd: connected to QMI LOC at %u:0x%x (GPS+GLO+GAL+BDS+QZSS+SBAS+NavIC)\n",
 	    cli.node, cli.port);

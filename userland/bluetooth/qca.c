@@ -624,14 +624,40 @@ int
 qca_bringup(const char *dir, const char *ramp, const char *nvm, uint32_t speed, const uint8_t addr[6])
 {
 	char rp[512], np[512];
+	static const char *const kFallbackDirs[] = {
+		"/var/root/btfw", "/redwood/share/btfw", "/var/tmp", NULL
+	};
 	if (qca_read_version() < 0)
 		return -1;
+	const bool is_cherokee = ((qca_ver.soc_id >> 16) == 0x4001u);
+	const char *fw_pfx = is_cherokee ? "crbtfw" : "apbtfw";
+	const char *nv_pfx = is_cherokee ? "crnv"   : "apnv";
 	if (!ramp) {
-		snprintf(rp, sizeof(rp), "%s/apbtfw%02x.tlv", dir, qca_ver.fw_rom);
+		snprintf(rp, sizeof(rp), "%s/%s%02x.tlv", dir, fw_pfx, qca_ver.fw_rom);
+		if (access(rp, R_OK) != 0) {
+			for (int i = 0; kFallbackDirs[i]; i++) {
+				char cand[512];
+				snprintf(cand, sizeof(cand), "%s/%s%02x.tlv", kFallbackDirs[i], fw_pfx, qca_ver.fw_rom);
+				if (access(cand, R_OK) == 0) {
+					snprintf(rp, sizeof(rp), "%s", cand);
+					break;
+				}
+			}
+		}
 		ramp = rp;
 	}
 	if (!nvm) {
-		snprintf(np, sizeof(np), "%s/apnv%02x.bin", dir, qca_ver.fw_rom);
+		snprintf(np, sizeof(np), "%s/%s%02x.bin", dir, nv_pfx, qca_ver.fw_rom);
+		if (access(np, R_OK) != 0) {
+			for (int i = 0; kFallbackDirs[i]; i++) {
+				char cand[512];
+				snprintf(cand, sizeof(cand), "%s/%s%02x.bin", kFallbackDirs[i], nv_pfx, qca_ver.fw_rom);
+				if (access(cand, R_OK) == 0) {
+					snprintf(np, sizeof(np), "%s", cand);
+					break;
+				}
+			}
+		}
 		nvm = np;
 	}
 	if (speed && speed != 115200 && qca_set_speed(speed) < 0)

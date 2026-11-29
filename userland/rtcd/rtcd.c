@@ -56,6 +56,7 @@ static int
 load_offset(long *off)
 {
 	FILE *f = fopen(OFFSET_PATH, "r");
+	if (!f) f = fopen("/var/tmp/rtc_offset", "r");
 	if (!f) return -1;
 	int ok = fscanf(f, "%ld", off) == 1;
 	fclose(f);

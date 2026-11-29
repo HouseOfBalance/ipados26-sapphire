@@ -825,7 +825,7 @@ apply_boost_policy(void)
 	(void)sysctl_set_int("kern.sweet_launch_boost_enabled", en);
 }
 
-static int
+static int __attribute__((unused))
 send_dsi_cmd(uint8_t cmd, const uint8_t *params, int param_count)
 {
 	if (!has_dsi_sysctl || param_count < 0 || param_count > 30) {
@@ -849,19 +849,16 @@ enter_deep_sleep(void)
 	}
 	capture_baseline_settings();
 	(void)sync_external_overrides();
-	logf("Entering deep sleep: panel idle unstage + E-cluster parking");
+	logf("Entering deep sleep: deferring panel scanout & CPU floor to SweetFramebuffer");
 
-	/* Enable MDP border-color unstage + idle vsync (patch 0362) */
-	(void)sysctl_set_uint("kern.sweet_panel_sleep", 2);
-
-	/* Optional raw DSI commands on kernels exposing kern.sweet_dsi_cmd */
-	(void)send_dsi_cmd(0x28, NULL, 0);
-	(void)send_dsi_cmd(0x10, NULL, 0);
-
-	/* Offload movable work to efficiency cluster while screen is off */
+	/*
+	 * Do NOT send raw MIPI DSI 0x28/0x10 (Sleep In) or force sweet_panel_sleep=2 here:
+	 * Sapphire's DSC AMOLED panel loses DSC PPS / gamma state after 0x10 without a full
+	 * panel re-init sequence (waking to a solid grey screen), and SweetFramebuffer in XNU
+	 * already blanks AMOLED pixels to 0x000000 and scales OSM CPU down/up atomically via
+	 * sweet_cpufreq_panel_notify(0/1) on RequestPowerChange.
+	 */
 	set_tracked_int_sysctl("kern.sweet_sched", 3, &last_applied_sched);
-	set_tracked_int_sysctl("kern.sweet_cpu_max_freq", CPU_FREQ_CRIT_KHZ, &last_applied_cpu_max);
-	set_tracked_int_sysctl("kern.sweet_gpu_max_freq", GPU_FREQ_CRIT_HZ, &last_applied_gpu_max);
 	(void)sysctl_set_int("kern.sweet_touch_boost_enabled", 0);
 	(void)sysctl_set_int("kern.sweet_launch_boost_enabled", 0);
 
@@ -877,13 +874,7 @@ exit_deep_sleep(void)
 	if (!deep_sleep_active) {
 		return;
 	}
-	logf("Exiting deep sleep: restoring panel & thermal policy");
-
-	if (send_dsi_cmd(0x11, NULL, 0) == 0) {
-		usleep(120000); /* 120ms per MIPI DSI spec when Sleep Out was sent */
-		(void)send_dsi_cmd(0x29, NULL, 0);
-	}
-	(void)sysctl_set_uint("kern.sweet_panel_sleep", have_saved_panel_sleep ? saved_panel_sleep : 1u);
+	logf("Exiting deep sleep: restoring active thermal policy");
 
 	deep_sleep_active = 0;
 	therm_policy &= ~POLICY_DEEP_SLEEP;
@@ -953,8 +944,21 @@ evaluate_thermal_state(void)
 	for (int i = 0; i < zone_count; i++) {
 		int temp = sample_zone_filtered(i);
 		zone_temp[i] = temp;
-		if (temp > max_temp) {
-			max_temp = temp;
+		if (temp < 0) {
+			continue;
+		}
+		/*
+		 * Zone 0 (SoC TSENS0) and Zone 1 (GPU) report raw silicon junction Tj
+		 * (normally 50..70 C during active load), whereas TRIP_* thresholds
+		 * (40 / 45 / 50 C) are skin/battery temperatures. Offset Tj by 30 C so
+		 * throttling starts at 70 C / 75 C / 80 C die (or 40 / 45 / 50 C battery/skin).
+		 */
+		int eff = (i == ZONE_SOC || i == ZONE_GPU) ? (temp - 30000) : temp;
+		if (eff < 0) {
+			eff = 0;
+		}
+		if (eff > max_temp) {
+			max_temp = eff;
 			hottest_zone = i;
 		}
 	}

@@ -41,6 +41,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -354,9 +355,69 @@ hk_return_nil(__unused id self, __unused SEL selector)
  */
 
 static void
+hk_poster_remote_view_did_load(id self, __unused SEL selector)
+{
+	struct objc_super sup = {
+		.receiver = self,
+		.super_class = objc_getClass("UIViewController"),
+	};
+	if (sup.super_class != NULL) {
+		((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel_registerName("viewDidLoad"));
+	}
+	id view = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("view"));
+	Class uicolor = objc_getClass("UIColor");
+	if (view != NULL && uicolor != NULL) {
+		id black = ((id (*)(Class, SEL))objc_msgSend)(uicolor, sel_registerName("blackColor"));
+		if (black != NULL) {
+			((void (*)(id, SEL, id))objc_msgSend)(view, sel_registerName("setBackgroundColor:"), black);
+		}
+		((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setOpaque:"), YES);
+	}
+}
+
+static unsigned
+hk_block_poster_methods_on_class(const char *cls_name)
+{
+	Class cls = objc_getClass(cls_name);
+	unsigned int count = 0, patched = 0;
+	Method *methods;
+
+	if (cls == NULL) {
+		return 0;
+	}
+	methods = class_copyMethodList(cls, &count);
+	if (methods == NULL) {
+		return 0;
+	}
+	for (unsigned int i = 0; i < count; i++) {
+		SEL s = method_getName(methods[i]);
+		const char *sname = s ? sel_getName(s) : NULL;
+		const char *types = method_getTypeEncoding(methods[i]);
+		if (sname == NULL || types == NULL) {
+			continue;
+		}
+		if (strstr(sname, "startPoster") != NULL || strstr(sname, "connectPoster") != NULL ||
+		    strstr(sname, "updatePosterScene") != NULL || strstr(sname, "activatePoster") != NULL) {
+			if (types[0] == 'v') {
+				method_setImplementation(methods[i], (IMP)hk_noop);
+				patched++;
+			}
+		} else if (strstr(sname, "createPoster") != NULL) {
+			if (types[0] == '@') {
+				method_setImplementation(methods[i], (IMP)hk_return_nil);
+				patched++;
+			}
+		}
+	}
+	free(methods);
+	return patched;
+}
+
+static void
 posterboard_kill(void)
 {
-	IMP cs_poster, cs_wallpaper;
+	IMP cs_poster, cs_wallpaper, pb_remote;
+	unsigned dyn = 0;
 
 	/*
 	 * Prevent SpringBoard from creating a PosterBoard scene controller.
@@ -372,7 +433,8 @@ posterboard_kill(void)
 	    "_startPosterBoardSceneSession", 0, (IMP)hk_noop);
 
 	/*
-	 * Also try the iPadOS 26 variant class names.
+	 * Also try the iPadOS 26 variant class names, including PBUIPosterWallpaperRemoteViewController
+	 * (which otherwise leaves an opaque grey uninitialized scene placeholder on Lock Screen).
 	 */
 	if (cs_poster == NULL) {
 		cs_poster = replace_method("CSProminentDisplaySceneController",
@@ -386,9 +448,16 @@ posterboard_kill(void)
 		cs_wallpaper = replace_method("CSWallpaperViewController",
 		    "_startPosterBoardSceneSession", 0, (IMP)hk_noop);
 	}
+	pb_remote = replace_method("PBUIPosterWallpaperRemoteViewController",
+	    "viewDidLoad", 0, (IMP)hk_poster_remote_view_did_load);
 
-	say("hakios: PosterBoard kill: scene=%s wallpaper=%s (lock screen shows solid background)\n",
-	    cs_poster ? "blocked" : "NOT found", cs_wallpaper ? "blocked" : "NOT found");
+	dyn += hk_block_poster_methods_on_class("PBUIPosterWallpaperRemoteViewController");
+	dyn += hk_block_poster_methods_on_class("CSCoverSheetViewController");
+	dyn += hk_block_poster_methods_on_class("CSCoverSheetWallpaperViewController");
+
+	say("hakios: PosterBoard kill: scene=%s wallpaper=%s pb_remote=%s dyn=%u (lock screen shows solid background)\n",
+	    cs_poster ? "blocked" : "NOT found", cs_wallpaper ? "blocked" : "NOT found",
+	    pb_remote ? "black" : "NOT found", dyn);
 }
 
 static void
@@ -452,24 +521,98 @@ hk_seed_mc_meta_file(const char *path, const char *build)
 	}
 }
 
+static bool
+hk_file_contains_ascii(const char *path, const char *needle)
+{
+	char buf[8192];
+	size_t nlen = strlen(needle);
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		return false;
+	}
+	ssize_t r = read(fd, buf, sizeof(buf));
+	close(fd);
+	if (r <= 0 || (size_t)r < nlen) {
+		return false;
+	}
+	for (size_t i = 0; i + nlen <= (size_t)r; i++) {
+		if (memcmp(buf + i, needle, nlen) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
-seed_mc_migrated(void)
+seed_mc_migrated_once(void)
 {
 	char build[32] = "23B85";
 	size_t bsz = sizeof(build) - 1;
 	/*
 	 * Pure POSIX paths only: calling MCSystemMetadataFilePath() during SpringBoard's ctor
 	 * blocks on containermanagerd XPC for ~100 s before containermanagerd is up.
+	 * Also scan /private/var/containers/Shared/SystemGroup/<UUID> so whichever UUID container
+	 * containermanagerd assigned to systemgroup.com.apple.configurationprofiles gets MCMeta.plist.
 	 */
 	static const char *const paths[] = {
 		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/MCMeta.plist",
 		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/UserSettings/MCMeta.plist",
+		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/PublicInfo/MCMeta.plist",
 		"/private/var/mobile/Library/ConfigurationProfiles/MCMeta.plist",
+		"/private/var/mobile/Library/ConfigurationProfiles/UserSettings/MCMeta.plist",
+		"/private/var/mobile/Library/ConfigurationProfiles/PublicInfo/MCMeta.plist",
 	};
 
 	(void)sysctlbyname("kern.osversion", build, &bsz, NULL, 0);
 	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
 		hk_seed_mc_meta_file(paths[i], build);
+	}
+
+	DIR *d = opendir("/private/var/containers/Shared/SystemGroup");
+	if (d != NULL) {
+		struct dirent *de;
+		while ((de = readdir(d)) != NULL) {
+			if (de->d_name[0] == '.') {
+				continue;
+			}
+			char meta_plist[512], cp_dir[512], p1[640], p2[640], p3[640];
+			struct stat st;
+			snprintf(meta_plist, sizeof(meta_plist),
+			    "/private/var/containers/Shared/SystemGroup/%s/.com.apple.mobile_container_manager.metadata.plist",
+			    de->d_name);
+			snprintf(cp_dir, sizeof(cp_dir),
+			    "/private/var/containers/Shared/SystemGroup/%s/Library/ConfigurationProfiles",
+			    de->d_name);
+			if (strcmp(de->d_name, "systemgroup.com.apple.configurationprofiles") != 0 &&
+			    stat(cp_dir, &st) != 0 &&
+			    !hk_file_contains_ascii(meta_plist, "configurationprofiles")) {
+				continue;
+			}
+			snprintf(p1, sizeof(p1), "%s/MCMeta.plist", cp_dir);
+			snprintf(p2, sizeof(p2), "%s/UserSettings/MCMeta.plist", cp_dir);
+			snprintf(p3, sizeof(p3), "%s/PublicInfo/MCMeta.plist", cp_dir);
+			hk_seed_mc_meta_file(p1, build);
+			hk_seed_mc_meta_file(p2, build);
+			hk_seed_mc_meta_file(p3, build);
+		}
+		closedir(d);
+	}
+}
+
+static void
+seed_mc_migrated(void)
+{
+	static bool scheduled;
+	seed_mc_migrated_once();
+	if (!scheduled) {
+		scheduled = true;
+		dispatch_queue_t bg = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), bg, ^{
+			seed_mc_migrated_once();
+		});
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), bg, ^{
+			seed_mc_migrated_once();
+		});
 	}
 }
 
@@ -2379,26 +2522,43 @@ accessibility_settings(void)
 		{ "ax_rt=", "_AXSSetEnhanceBackgroundContrastEnabled", "Reduce Transparency" },
 		{ "ax_rm=", "_AXSSetReduceMotionEnabled", "Reduce Motion" },
 	};
-	void *library;
+	const char *seed_marker = "/private/var/mobile/Library/Preferences/.hakios-ax-seeded";
+	struct stat mst;
+	bool need_default_seed = (stat(seed_marker, &mst) != 0);
+	bool did_seed = false;
+	void *library = NULL;
 
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
-		return;
-	}
+	(void)sysctlbyname("kern.bootargs", arguments, &size, NULL, 0);
 	for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
 		const char *at = strstr(arguments, settings[i].arg);
+		bool has_explicit = (at != NULL && (at == arguments || at[-1] == ' '));
+		Boolean target_on = true;
 		void (*set)(Boolean);
 
-		if (at == NULL || (at != arguments && at[-1] != ' ')) {
+		if (has_explicit) {
+			target_on = atoi(at + strlen(settings[i].arg)) != 0;
+		} else if (!need_default_seed) {
 			continue;
 		}
-		if ((library = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)) == NULL ||
-		    (set = (void (*)(Boolean))dlsym(library, settings[i].setter)) == NULL) {
+		if (library == NULL && (library = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)) == NULL) {
+			say("hakios: %s: no libAccessibility\n", settings[i].what);
+			continue;
+		}
+		if ((set = (void (*)(Boolean))dlsym(library, settings[i].setter)) == NULL) {
 			say("hakios: %s: no %s in libAccessibility\n", settings[i].what, settings[i].setter);
 			continue;
 		}
-		set(atoi(at + strlen(settings[i].arg)) != 0);
-		say("hakios: %s %s (%s%d)\n", settings[i].what, atoi(at + strlen(settings[i].arg)) ? "on" : "off", settings[i].arg,
-		    atoi(at + strlen(settings[i].arg)));
+		set(target_on);
+		did_seed = true;
+		say("hakios: %s %s (%s)\n", settings[i].what, target_on ? "on" : "off",
+		    has_explicit ? "boot-arg" : "default-seed");
+	}
+	if (need_default_seed && did_seed) {
+		int fd = open(seed_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			(void)write(fd, "1\n", 2);
+			close(fd);
+		}
 	}
 }
 

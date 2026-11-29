@@ -2493,6 +2493,15 @@ hm_make_target_device_arch(uint32_t sub, uint32_t ver)
 			HM_ONCE("%s is not shown the device: the window server alone is (metal_all=1: every process)\n", name ? name : "?");
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}
+		if (name != NULL && strcmp(name, "backboardd") == 0) {
+			static dispatch_once_t bl_once;
+			dispatch_once(&bl_once, ^{
+				if (access("/var/tmp/no-brightness-bridge", F_OK) != 0 &&
+				    access("/redwood/lib/SapphireBrightness.dylib", R_OK) == 0) {
+					(void)dlopen("/redwood/lib/SapphireBrightness.dylib", RTLD_NOW);
+				}
+			});
+		}
 	}
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/build.sh M2V=1): its own objects, from the device down */
