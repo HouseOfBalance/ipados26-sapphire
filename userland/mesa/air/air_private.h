@@ -132,6 +132,8 @@ struct air_ctx {
    struct hash_table *phi_cursors;
    /* phi -> nir register decl */
    struct hash_table *phi_regs;
+   /* nir_def * known to depend on non-constant inputs (prevents exponential DAG re-walks) */
+   struct hash_table *nonconst_defs;
    /* Where this function's constants are built: the top of its entry block,
     * which dominates every use of them. air_get caches a constant the first
     * time it is asked for, so the def has to be somewhere every later block

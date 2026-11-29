@@ -52,14 +52,19 @@ air_note(struct air_ctx *c, const char *fmt, ...)
 /* -- values ------------------------------------------------------------- */
 
 static nir_def *
-fold_const_def(struct air_ctx *c, nir_def *def)
+fold_const_def_depth(struct air_ctx *c, nir_def *def, unsigned depth)
 {
    if (!def || c->error[0] || def->parent_instr->type != nir_instr_type_alu)
       return def;
+   if (c->nonconst_defs && _mesa_hash_table_search(c->nonconst_defs, def))
+      return def;
+   if (depth >= 64)
+      return def;
+
    nir_alu_instr *alu = nir_instr_as_alu(def->parent_instr);
    unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
    for (unsigned i = 0; i < num_inputs; i++)
-      fold_const_def(c, alu->src[i].src.ssa);
+      fold_const_def_depth(c, alu->src[i].src.ssa, depth + 1);
 
    nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
    unsigned bit_size = 0;
@@ -71,8 +76,12 @@ fold_const_def(struct air_ctx *c, nir_def *def)
           !nir_alu_type_get_type_size(nir_op_infos[alu->op].input_types[i]))
          bit_size = alu->src[i].src.ssa->bit_size;
       nir_instr *si = alu->src[i].src.ssa->parent_instr;
-      if (si->type != nir_instr_type_load_const)
+      if (si->type != nir_instr_type_load_const) {
+         if (!c->nonconst_defs)
+            c->nonconst_defs = _mesa_pointer_hash_table_create(c->mem_ctx);
+         _mesa_hash_table_insert(c->nonconst_defs, def, def);
          return def;
+      }
       nir_load_const_instr *lc = nir_instr_as_load_const(si);
       for (unsigned j = 0; j < nir_ssa_alu_instr_src_components(alu, i); j++)
          src[i][j] = lc->value[alu->src[i].swizzle[j]];
@@ -99,6 +108,12 @@ fold_const_def(struct air_ctx *c, nir_def *def)
    nir_instr_free(&alu->instr);
    c->b.cursor = saved;
    return imm;
+}
+
+static nir_def *
+fold_const_def(struct air_ctx *c, nir_def *def)
+{
+   return fold_const_def_depth(c, def, 0);
 }
 
 struct air_val *
@@ -3383,7 +3398,8 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    nir_builder saved_b = c->b;
    const struct air_function *saved_fn = c->fn;
    struct hash_table *sv = c->values, *sb = c->blocks,
-                     *sp = c->phi_cursors, *sr = c->phi_regs;
+                     *sp = c->phi_cursors, *sr = c->phi_regs,
+                     *sn = c->nonconst_defs;
    nir_deref_instr *saved_ret = c->ret_deref;
    nir_deref_instr **saved_ret_fields = c->ret_fields;
    unsigned saved_num_ret_fields = c->num_ret_fields;
@@ -3394,6 +3410,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->blocks = _mesa_pointer_hash_table_create(c->mem_ctx);
    c->phi_cursors = _mesa_pointer_hash_table_create(c->mem_ctx);
    c->phi_regs = _mesa_pointer_hash_table_create(c->mem_ctx);
+   c->nonconst_defs = _mesa_pointer_hash_table_create(c->mem_ctx);
    c->b = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));
    c->b.impl->structured = false;
    c->const_cursor = nir_before_impl(c->b.impl);
@@ -3449,6 +3466,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->blocks = sb;
    c->phi_cursors = sp;
    c->phi_regs = sr;
+   c->nonconst_defs = sn;
    c->const_cursor = saved_consts;
    c->ret_deref = saved_ret;
    c->ret_fields = saved_ret_fields;
@@ -4498,6 +4516,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    c.blocks = _mesa_pointer_hash_table_create(ctx);
    c.phi_cursors = _mesa_pointer_hash_table_create(ctx);
    c.phi_regs = _mesa_pointer_hash_table_create(ctx);
+   c.nonconst_defs = _mesa_pointer_hash_table_create(ctx);
    c.num_params = fn->num_args;
    c.params = rzalloc_array(ctx, struct air_val *, MAX2(c.num_params, 1));
 
