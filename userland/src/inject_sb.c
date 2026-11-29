@@ -399,25 +399,19 @@ seed_mc_migrated(void)
 {
 	char build[32] = "23B85";
 	size_t bsz = sizeof(build) - 1;
-	static const char *const syms[] = { "MCSystemMetadataFilePath", "MCUserMetadataFilePath" };
-	static const char *const fallbacks[] = {
+	/*
+	 * Pure POSIX paths only: calling MCSystemMetadataFilePath() during SpringBoard's ctor
+	 * blocks on containermanagerd XPC for ~100 s before containermanagerd is up.
+	 */
+	static const char *const paths[] = {
 		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/MCMeta.plist",
 		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/UserSettings/MCMeta.plist",
 		"/private/var/mobile/Library/ConfigurationProfiles/MCMeta.plist",
 	};
 
 	(void)sysctlbyname("kern.osversion", build, &bsz, NULL, 0);
-	for (unsigned i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
-		id (*fn)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, syms[i]);
-		id ns = fn != NULL ? fn() : NULL;
-		const char *cstr = ns != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(ns, sel_registerName("UTF8String")) : NULL;
-
-		if (cstr != NULL) {
-			hk_seed_mc_meta_file(cstr, build);
-		}
-	}
-	for (unsigned i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
-		hk_seed_mc_meta_file(fallbacks[i], build);
+	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		hk_seed_mc_meta_file(paths[i], build);
 	}
 }
 

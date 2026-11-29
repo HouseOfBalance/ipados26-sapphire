@@ -138,10 +138,15 @@ def _classify_simd_fp_insn(insn):
         ubit = (insn >> 29) & 1
         if (ubit == 0 and opc in (1, 5, 9)) or (ubit == 1 and opc == 9):
             return 'feat_fp16'
-    # 6c. Scalar SIMD FP16 3-same / by-element / 2-reg misc:
+    # 6c. Scalar SIMD FP16 3-same / by-element / 2-reg misc / pairwise + Vector across-lanes + SIMD fixed-point:
     if (insn & 0xDF60C400) == 0x5E400400 or (insn & 0xDF7E0C00) == 0x5E780800:
         return 'feat_fp16'
     if (insn & 0xDFC00400) == 0x5F000000 and ((insn >> 12) & 0xF) in (1, 5, 9):
+        return 'feat_fp16'
+    if (insn & 0xBF7FCC00) == 0x0E30C800 or (insn & 0xFF7FCC00) == 0x5E30C800:
+        return 'feat_fp16'
+    if (((insn & 0x9F70FC00) in (0x0F10E400, 0x0F10FC00) or
+            (insn & 0xDF70FC00) in (0x5F10E400, 0x5F10FC00)) and ((insn >> 19) & 0xE) == 2):
         return 'feat_fp16'
     # 6d. Scalar FP16 3-source (FMADD / FMSUB / FNMADD / FNMSUB Hd):
     if (insn & 0xFFC00000) == 0x1FC00000:
