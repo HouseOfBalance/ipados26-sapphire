@@ -3800,13 +3800,82 @@ phi_edge_may_be_live(const struct air_block *pred, const struct air_block *dst,
 }
 
 static bool
+ptr_val_has_image(const struct air_val *v)
+{
+   if (!v)
+      return false;
+   if (v->kind == AIR_VAL_PTR)
+      return v->ptr.is_image;
+   if (v->kind == AIR_VAL_PTR_SELECT)
+      return ptr_val_has_image(v->elems[0]) || ptr_val_has_image(v->elems[1]);
+   return false;
+}
+
+static bool
+ptr_val_common_place(const struct air_val *v, const struct air_val **first,
+                     bool *all_same)
+{
+   if (!v)
+      return false;
+   if (v->kind == AIR_VAL_PTR) {
+      if (!*first)
+         *first = v;
+      else if ((*first)->ptr.class != v->ptr.class ||
+               (*first)->ptr.binding != v->ptr.binding ||
+               (*first)->ptr.is_image != v->ptr.is_image)
+         return false;
+      else if (!same_ptr(&(*first)->ptr, &v->ptr))
+         *all_same = false;
+      return true;
+   }
+   if (v->kind == AIR_VAL_PTR_SELECT) {
+      *all_same = false;
+      return ptr_val_common_place(v->elems[0], first, all_same) &&
+             ptr_val_common_place(v->elems[1], first, all_same);
+   }
+   return false;
+}
+
+static bool
+ptr_val_matches_place(const struct air_val *v, const struct air_ptr *place)
+{
+   if (!v)
+      return false;
+   if (v->kind == AIR_VAL_PTR)
+      return v->ptr.class == place->class && v->ptr.binding == place->binding &&
+             v->ptr.is_image == place->is_image;
+   if (v->kind == AIR_VAL_PTR_SELECT)
+      return ptr_val_matches_place(v->elems[0], place) &&
+             ptr_val_matches_place(v->elems[1], place);
+   return false;
+}
+
+static nir_def *
+ptr_val_offset(struct air_ctx *c, const struct air_val *v)
+{
+   if (v->kind == AIR_VAL_PTR)
+      return ptr_offset(c, v->ptr);
+   assert(v->kind == AIR_VAL_PTR_SELECT);
+   nir_def *a = ptr_val_offset(c, v->elems[0]);
+   nir_def *b = ptr_val_offset(c, v->elems[1]);
+   return nir_bcsel(&c->b, v->def, a, b);
+}
+
+static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in,
                     const struct air_block *blk, const bool *reachable,
                     const bool *visited, const bool *live,
                     const struct air_block *const *const_succ, nir_builder *entry)
 {
-   struct air_val *first = NULL;
-   bool all_same = true, has_backedge = false;
+   const struct air_val *first = NULL;
+   struct air_val **valid_vals =
+      rzalloc_array(c->mem_ctx, struct air_val *, MAX2(in->num_operands, 1));
+   unsigned *valid_indices =
+      rzalloc_array(c->mem_ctx, unsigned, MAX2(in->num_operands, 1));
+   unsigned n_valid = 0;
+   bool all_same = true, same_place = true, has_backedge = false;
+   bool has_image = false;
+
    for (unsigned k = 0; k < in->num_operands; k++) {
       if (!phi_edge_may_be_live(in->targets[k], blk, reachable, visited, live, const_succ))
          continue;
@@ -3820,34 +3889,47 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in,
          has_backedge = true;
          continue;
       }
-      if (v->kind != AIR_VAL_PTR)
+      if (!val_is_pointerish(v))
          return air_error(c, "instruction: a phi of pointers one of whose operands is "
-                             "%s", v->kind == AIR_VAL_PTR_SELECT
-                                      ? "itself a pointer chosen at run time"
-                                      : "not a resolved pointer");
-      if (!first)
-         first = v;
-      else if (first->ptr.class != v->ptr.class || first->ptr.binding != v->ptr.binding ||
-               first->ptr.is_image != v->ptr.is_image)
-         return air_error(c, "instruction: a phi between pointers that name different "
-                             "places, which would have to be chosen at run time");
-      else if (!same_ptr(&first->ptr, &v->ptr))
-         all_same = false;
+                             "not a resolved pointer");
+      valid_vals[n_valid] = v;
+      valid_indices[n_valid] = k;
+      n_valid++;
+      if (ptr_val_has_image(v))
+         has_image = true;
+      if (!ptr_val_common_place(v, &first, &all_same))
+         same_place = false;
    }
-   if (!first)
+   if (!n_valid)
       return air_error(c, "instruction: a phi of pointers with no reachable operand");
-   if (!has_backedge && all_same) {
-      air_set(c, &in->base, first);
+   if (!has_backedge && all_same && first) {
+      air_set(c, &in->base, (struct air_val *)first);
       return true;
    }
-   if (!ptr_class_has_byte_offset(first->ptr.class))
+   if (!has_backedge && n_valid == 1) {
+      air_set(c, &in->base, valid_vals[0]);
+      return true;
+   }
+   if (same_place && first && ptr_class_has_byte_offset(first->ptr.class)) {
+      nir_def *reg = nir_decl_reg(entry, 1, 32, 0);
+      _mesa_hash_table_insert(c->phi_regs, in, reg);
+      struct air_ptr p = first->ptr;
+      p.offset = nir_load_reg(&c->b, reg);
+      air_set(c, &in->base, air_val_ptr(c, p));
+      return true;
+   }
+   if (has_backedge || has_image)
       return air_error(c, "instruction: a phi between pointers that name different "
                           "places, which would have to be chosen at run time");
-   nir_def *reg = nir_decl_reg(entry, 1, 32, 0);
-   _mesa_hash_table_insert(c->phi_regs, in, reg);
-   struct air_ptr p = first->ptr;
-   p.offset = nir_load_reg(&c->b, reg);
-   air_set(c, &in->base, air_val_ptr(c, p));
+   nir_def *tag_reg = nir_decl_reg(entry, 1, 32, 0);
+   _mesa_hash_table_insert(c->phi_regs, in, tag_reg);
+   nir_def *tag = nir_load_reg(&c->b, tag_reg);
+   struct air_val *sel = valid_vals[n_valid - 1];
+   for (int idx = (int)n_valid - 2; idx >= 0; idx--) {
+      nir_def *eq = nir_ieq_imm(&c->b, tag, valid_indices[idx]);
+      sel = air_val_ptr_select(c, eq, valid_vals[idx], sel);
+   }
+   air_set(c, &in->base, sel);
    return true;
 }
 
@@ -4086,18 +4168,21 @@ translate_body(struct air_ctx *c)
             c->b.cursor = *(nir_cursor *)ce->data;
             nir_def *val = NULL;
             if (is_ptr_phi) {
-               if (is_undef_ptr_const(in->operands[k])) {
+               if (phi_val && phi_val->kind == AIR_VAL_PTR_SELECT) {
+                  val = nir_imm_int(&c->b, (int)k);
+               } else if (is_undef_ptr_const(in->operands[k])) {
                   val = nir_undef(&c->b, 1, 32);
                } else {
-                  struct air_val *pv = air_get(c, in->operands[k]);
-                  if (!pv || pv->kind != AIR_VAL_PTR || !phi_val ||
-                      pv->ptr.class != phi_val->ptr.class ||
-                      pv->ptr.binding != phi_val->ptr.binding ||
-                      pv->ptr.is_image != phi_val->ptr.is_image)
+                  struct hash_entry *ve = _mesa_hash_table_search(c->values, in->operands[k]);
+                  struct air_val *pv = ve ? ve->data : NULL;
+                  if (!pv && air_value_as_constant(in->operands[k]))
+                     pv = air_get(c, in->operands[k]);
+                  if (!pv || !phi_val || phi_val->kind != AIR_VAL_PTR ||
+                      !ptr_val_matches_place(pv, &phi_val->ptr))
                      return air_error(c, "instruction: a phi between pointers that name "
                                          "different places, which would have to be chosen "
                                          "at run time");
-                  val = ptr_offset(c, pv->ptr);
+                  val = ptr_val_offset(c, pv);
                }
             } else {
                val = air_get_ssa(c, in->operands[k]);
