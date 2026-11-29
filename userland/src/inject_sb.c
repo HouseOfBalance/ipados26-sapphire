@@ -1274,9 +1274,10 @@ hk_does_not_recognize(id self, SEL selector, SEL asked)
 static void
 poster_guard_install(void)
 {
-	unsigned int count = 0, i, shown = 0;
-	Class *list = objc_copyClassList(&count);
-
+	/*
+	 * Do NOT call objc_copyClassList() inside a dyld constructor on OS 26: enumerating 100k+ shared-cache
+	 * classes under dyld/libobjc locks stalls SpringBoard's main thread indefinitely before UIApplicationMain.
+	 */
 	NSSetUncaughtExceptionHandler(exception_log);
 	orig_method_signature = (id (*)(id, SEL, SEL))replace_method("NSObject", "methodSignatureForSelector:", 0,
 	    (IMP)hk_method_signature);
@@ -1287,17 +1288,6 @@ poster_guard_install(void)
 	say("hakios: poster guard: sig=%s fwd=%s dnrs=%s, uncaught-exception logger on\n",
 	    orig_method_signature ? "ok" : "no", orig_forward_invocation ? "ok" : "no",
 	    orig_does_not_recognize ? "ok" : "no");
-
-	/* which poster-ish classes does this SpringBoard actually have? (true names, for the next hook) */
-	for (i = 0; list != NULL && i < count && shown < 80; i++) {
-		const char *name = class_getName(list[i]);
-
-		if (poster_class_name(name) || strstr(name, "PosterWallpaper") != NULL) {
-			say("hakios: poster class %s\n", name);
-			shown++;
-		}
-	}
-	free(list);
 }
 
 /*
