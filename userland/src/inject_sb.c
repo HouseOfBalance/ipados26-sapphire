@@ -1160,6 +1160,7 @@ poster_switcher_allowed(__unused id self, __unused SEL selector, id *explanation
  * and right on another is described: the same description goes to both.
  */
 #define SEND(type, object, name)        ((type (*)(id, SEL))objc_msgSend)((id)(object), sel_registerName(name))
+#define RESPONDS(object, name)       ((object) != NULL && class_respondsToSelector(object_getClass((id)(object)), sel_registerName(name)))
 #define SEND1(type, object, name, argument_type, argument) \
 	((type (*)(id, SEL, argument_type))objc_msgSend)((id)(object), sel_registerName(name), argument)
 
@@ -2043,8 +2044,10 @@ layers(void)
 	say("hakios: layers%s: %ld windows\n", layers_of, windows ? SEND(long, windows, "count") : 0L);
 	if (authentication != NULL) {
 		say("hakios: layers: the user is %sauthenticated, %s passcode, the display %sin secure mode\n",
-		    SEND(BOOL, authentication, "isAuthenticated") ? "" : "NOT ", SEND(BOOL, authentication, "hasPasscodeSet") ? "a" : "no",
-		    SEND(BOOL, authentication, "inSecureDisplayMode") ? "" : "not ");
+		    !RESPONDS(authentication, "isAuthenticated") ? "?" : SEND(BOOL, authentication, "isAuthenticated") ? "" : "NOT ",
+		    !RESPONDS(authentication, "hasPasscodeSet") ? "?" : SEND(BOOL, authentication, "hasPasscodeSet") ? "a" : "no",
+		    /* OS 26: SBFUserAuthenticationController no longer implements -inSecureDisplayMode (SIGABRT). */
+		    !RESPONDS(authentication, "inSecureDisplayMode") ? "? " : SEND(BOOL, authentication, "inSecureDisplayMode") ? "" : "not ");
 	}
 	for (long i = 0; windows != NULL && i < SEND(long, windows, "count"); i++) {
 		id w = SEND1(id, windows, "objectAtIndex:", long, i);
