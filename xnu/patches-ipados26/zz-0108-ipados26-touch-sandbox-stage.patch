@@ -19,7 +19,7 @@ index 109a34a..a2eea5d 100644
  		if (id >= TOUCH_MAX) {
  			break; /* vendor's unused-record sentinel */
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-index c6f49ae..3713710 100644
+index c6f49ae..35ce1ce 100644
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
 @@ -25,8 +25,10 @@
@@ -33,7 +33,7 @@ index c6f49ae..3713710 100644
  #include <miscfs/devfs/devfs.h>
  #include <kern/locks.h>
  #include <kern/clock.h>
-@@ -1589,4 +1591,101 @@ sysctl_sweet_inbox SYSCTL_HANDLER_ARGS
+@@ -1589,4 +1591,111 @@ sysctl_sweet_inbox SYSCTL_HANDLER_ARGS
  }
  SYSCTL_PROC(_kern, OID_AUTO, sweet_inbox, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
      0, 0, sysctl_sweet_inbox, "S", "sapphire: the inbox after the root volume (new: u64 offset; old: up to 1 MiB)");
@@ -102,7 +102,17 @@ index c6f49ae..3713710 100644
 +		memcpy(&elen, e + 8, sizeof(elen));
 +		memcpy(path, e + 56, 191);
 +		path[191] = '\0';
-+		if (path[0] != '@' || path[1] != '/' || strstr(path + 1, "..") != NULL) {
++		if (path[0] != '@' || path[1] != '/') {
++			continue;
++		}
++		bool dotdot = false;
++		for (size_t k = 1; path[k] != '\0'; k++) {
++			if (path[k] == '.' && path[k + 1] == '.') {
++				dotdot = true;
++				break;
++			}
++		}
++		if (dotdot) {
 +			continue;
 +		}
 +		if (eoff < 4096ull || elen > (hi - lo) || eoff > (hi - lo) - elen) {
