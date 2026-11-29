@@ -1,0 +1,170 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 109a34a..a2eea5d 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -919,8 +919,15 @@ touch_focaltech(void)
+ 		}
+ 		return EIO;
+ 	}
++	if (n == 0) {
++		touch_report(0, x, y);
++		return 0;
++	}
+ 	for (unsigned i = 0; i < TOUCH_MAX; ++i) {
+ 		const uint8_t *p = buf + 3u + 6u * i;
++		if (i >= n && (p[0] | p[1] | p[2] | p[3] | p[4] | p[5]) == 0) {
++			break; /* FT3519T fw 0x2c zero-fills unused contact slots */
++		}
+ 		unsigned id = p[2] >> 4, event = p[0] >> 6;
+ 		if (id >= TOUCH_MAX) {
+ 			break; /* vendor's unused-record sentinel */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index c6f49ae..3713710 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -25,8 +25,10 @@
+ #include <sys/conf.h>
+ #include <sys/disk.h>
+ #include <sys/errno.h>
++#include <sys/fcntl.h>
+ #include <sys/proc.h>
+ #include <sys/uio.h>
++#include <sys/vnode.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <kern/clock.h>
+@@ -1589,4 +1591,101 @@ sysctl_sweet_inbox SYSCTL_HANDLER_ARGS
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, sweet_inbox, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
+     0, 0, sysctl_sweet_inbox, "S", "sapphire: the inbox after the root volume (new: u64 offset; old: up to 1 MiB)");
++
++/*
++ * Opt-in early VFS staging from the SPHIPAQ1 inbox (boot-arg sweet_stage=1):
++ * Runs in bsdinit_task right before launchd starts. Any inbox entry named "@/abs/path"
++ * is written atomically into the mounted RW HFS+ root volume so updated bundles/plists
++ * can be deployed from Android in <1s without reflashing the 24 GiB rootfs.
++ */
++void sweet_stage_inbox(void);
++
++void
++sweet_stage_inbox(void)
++{
++	uint32_t stage = 0;
++	char want[64] = "userdata";
++	unsigned slot = 0;
++	uint8_t *hdr = NULL;
++	uint8_t *chunk = NULL;
++	const size_t chunk_cap = 65536u;
++
++	if (!PE_parse_boot_argn("sweet_stage", &stage, sizeof(stage)) || !stage || !su.ready) {
++		return;
++	}
++	PE_parse_boot_argn("ufsroot", want, sizeof(want));
++	lck_mtx_lock(&sweet_ufs_lock);
++	int error = ufs_lookup_part(want, &slot);
++	uint64_t p = error ? 0 : part_cache[slot].nblocks * UFS_BLOCK;
++	lck_mtx_unlock(&sweet_ufs_lock);
++	if (error || p < INBOX_LOG_BYTES + INBOX_BYTES + 64 * INBOX_MIB) {
++		return;
++	}
++	uint64_t lo = (p - INBOX_LOG_BYTES - INBOX_BYTES) / INBOX_MIB * INBOX_MIB;
++	uint64_t hi = p - INBOX_LOG_BYTES;
++
++	hdr = kalloc_data(4096, Z_WAITOK | Z_ZERO);
++	chunk = kalloc_data(chunk_cap, Z_WAITOK);
++	if (hdr == NULL || chunk == NULL) {
++		if (hdr != NULL) {
++			kfree_data(hdr, 4096);
++		}
++		if (chunk != NULL) {
++			kfree_data(chunk, chunk_cap);
++		}
++		return;
++	}
++	if (sweet_ufs_read_part(want, lo, hdr, 4096) != 0 || memcmp(hdr, "SPHIPAQ1", 8) != 0) {
++		kfree_data(hdr, 4096);
++		kfree_data(chunk, chunk_cap);
++		return;
++	}
++	uint32_t count = 0;
++	memcpy(&count, hdr + 12, sizeof(count));
++	if (count > 15u) {
++		count = 15u;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	for (uint32_t i = 0; i < count; i++) {
++		const uint8_t *e = hdr + 24u + 256u * i;
++		uint64_t eoff = 0, elen = 0;
++		char path[192];
++		vnode_t vp = NULLVP;
++
++		memcpy(&eoff, e, sizeof(eoff));
++		memcpy(&elen, e + 8, sizeof(elen));
++		memcpy(path, e + 56, 191);
++		path[191] = '\0';
++		if (path[0] != '@' || path[1] != '/' || strstr(path + 1, "..") != NULL) {
++			continue;
++		}
++		if (eoff < 4096ull || elen > (hi - lo) || eoff > (hi - lo) - elen) {
++			printf("SWEET STAGE: %s invalid extent off=%llu len=%llu\n",
++			    path + 1, (unsigned long long)eoff, (unsigned long long)elen);
++			continue;
++		}
++		error = vnode_open(path + 1, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW,
++		    0755, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++		if (error != 0) {
++			printf("SWEET STAGE: open %s failed (%d)\n", path + 1, error);
++			continue;
++		}
++		uint64_t pos = 0;
++		while (pos < elen && error == 0) {
++			size_t n = (elen - pos) > chunk_cap ? chunk_cap : (size_t)(elen - pos);
++			error = sweet_ufs_read_part(want, lo + eoff + pos, chunk, n);
++			if (error == 0) {
++				error = vn_rdwr(UIO_WRITE, vp, (caddr_t)chunk, (int)n, (off_t)pos,
++				    UIO_SYSSPACE, IO_UNIT | IO_SYNC | IO_NOAUTH,
++				    vfs_context_ucred(ctx), NULL, vfs_context_proc(ctx));
++			}
++			pos += n;
++		}
++		(void)vnode_close(vp, FWRITE, ctx);
++		printf("SWEET STAGE: wrote %s (%llu bytes, err=%d)\n",
++		    path + 1, (unsigned long long)elen, error);
++	}
++	kfree_data(hdr, 4096);
++	kfree_data(chunk, chunk_cap);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 006938e..2ebe2b7 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1133,6 +1133,11 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern void sweet_stage_inbox(void);
++	sweet_stage_inbox();
++#endif
++
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 3deaa3d..ecc5740 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -815,9 +815,11 @@ static int
+ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ {
+ 	if (priv == PRIV_WORK_INTERVAL ||
++	    priv == PRIV_DARKBOOT ||
+ 	    priv == PRIV_GLOBAL_PROC_INFO ||
+ 	    priv == PRIV_VM_FOOTPRINT_LIMIT ||
+-	    (priv >= 10000 && priv <= 10999)) {
++	    (priv >= 10000 && priv <= 10999) ||
++	    (priv >= 12000 && priv <= 12099)) {
+ 		return 0;
+ 	}
+ 	char name[20];

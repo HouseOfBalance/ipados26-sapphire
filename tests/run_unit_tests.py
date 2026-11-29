@@ -1278,6 +1278,29 @@ class TestRootfsTweaksAndCryptex(unittest.TestCase):
             self.assertIn('metal_gmem=1', args_txt)
             self.assertIn('metal_gmem_draws=56', args_txt)
 
+    def test_zz_0108_and_hakios_metal_ipados26_fixes(self):
+        p108 = os.path.join(PATCHES_DIR, 'zz-0108-ipados26-touch-sandbox-stage.patch')
+        self.assertTrue(os.path.isfile(p108))
+        with open(p108, 'r', encoding='utf-8') as f:
+            txt108 = f.read()
+        self.assertIn('FT3519T fw 0x2c zero-fills unused contact slots', txt108)
+        self.assertIn('PRIV_DARKBOOT', txt108)
+        self.assertIn('sweet_stage_inbox', txt108)
+
+        with open(os.path.join(REPO_ROOT, 'userland', 'src', 'HakiosMetalCA.m'), 'r', encoding='utf-8') as f:
+            hm_ca = f.read()
+        self.assertIn('setResponsibleTaskIDs:(const uint32_t *)taskIDs count:(uint32_t)count', hm_ca)
+        self.assertIn('hm_iogpu_peer_types', hm_ca)
+
+        with open(os.path.join(REPO_ROOT, 'hakios-metal', 'src', 'texture.cpp'), 'r', encoding='utf-8') as f:
+            tex_cpp = f.read()
+        self.assertIn('0x26424741u', tex_cpp)
+        self.assertIn('case 550: chosen = &kFallbackBGRA8;', tex_cpp)
+
+        with open(os.path.join(TOOLS_DIR, 'ipados26-root-tweaks.py'), 'r', encoding='utf-8') as f:
+            tweaks_py = f.read()
+        self.assertIn("'com.apple.cryptexd'", tweaks_py)
+
 
 class TestPythonToolchainAndCiConfigs(unittest.TestCase):
     """P2-15.5 & P2-11: Syntax-check all tools/ipados26*.py scripts and verify CI toolchain hardening."""

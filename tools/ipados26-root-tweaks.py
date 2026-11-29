@@ -34,6 +34,7 @@ DISABLED_DAEMON_SUBSTRINGS = (
     'com.apple.exclaves',
     'com.apple.tightbeam',
     'com.apple.diskarbitrationd',
+    'com.apple.cryptexd',
 )
 
 

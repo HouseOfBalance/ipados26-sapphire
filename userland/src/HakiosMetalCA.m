@@ -448,6 +448,46 @@ hm_protocol_types(Protocol *protocol, SEL sel, unsigned depth)
  * they are found here; a selector of a protocol that is not in this process at all (the AGX bundle's SPIs) has no
  * signature and goes to -doesNotRecognizeSelector: instead, which raises.
  */
+static const char *
+hm_iogpu_peer_types(Class cls, SEL sel)
+{
+	static const struct {
+		const char *ours;
+		const char *peers[3];
+	} map[] = {
+		{ "HakiosMetalDevice",                       { "IOGPUMetalDevice", NULL, NULL } },
+		{ "HakiosMetalCommandQueue",                 { "IOGPUMetalCommandQueue", NULL, NULL } },
+		{ "HakiosMetalCommandBuffer",                { "IOGPUMetalCommandBuffer", NULL, NULL } },
+		{ "HakiosMetalBuffer",                       { "IOGPUMetalBuffer", "IOGPUMetalResource", NULL } },
+		{ "HakiosMetalTexture",                      { "IOGPUMetalTexture", "IOGPUMetalResource", NULL } },
+		{ "HakiosMetalHeap",                         { "IOGPUMetalHeap", NULL, NULL } },
+		{ "HakiosMetalBlitCommandEncoder",           { "IOGPUMetalBlitCommandEncoder", "IOGPUMetalCommandEncoder", NULL } },
+		{ "HakiosMetalComputeCommandEncoder",        { "IOGPUMetalComputeCommandEncoder", "IOGPUMetalCommandEncoder", NULL } },
+		{ "HakiosMetalRenderCommandEncoder",         { "IOGPUMetalRenderCommandEncoder", "IOGPUMetalCommandEncoder", NULL } },
+		{ "HakiosMetalParallelRenderCommandEncoder", { "IOGPUMetalParallelRenderCommandEncoder", "IOGPUMetalCommandEncoder", NULL } },
+	};
+
+	for (Class c = cls; c != Nil; c = class_getSuperclass(c)) {
+		const char *name = class_getName(c);
+
+		for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+			if (strcmp(name, map[i].ours) != 0) {
+				continue;
+			}
+			for (size_t j = 0; map[i].peers[j] != NULL; j++) {
+				Class peer = objc_getClass(map[i].peers[j]);
+				Method m = peer != Nil ? class_getInstanceMethod(peer, sel) : NULL;
+				const char *types = m != NULL ? method_getTypeEncoding(m) : NULL;
+
+				if (types != NULL) {
+					return types;
+				}
+			}
+		}
+	}
+	return NULL;
+}
+
 static NSMethodSignature *
 hm_protocol_signature(Class cls, SEL sel)
 {
@@ -462,6 +502,13 @@ hm_protocol_signature(Class cls, SEL sel)
 		free(protocols);
 		if (types != NULL) {
 			return [NSMethodSignature signatureWithObjCTypes:types];
+		}
+	}
+	{
+		const char *peerTypes = hm_iogpu_peer_types(cls, sel);
+
+		if (peerTypes != NULL) {
+			return [NSMethodSignature signatureWithObjCTypes:peerTypes];
 		}
 	}
 	return nil;
@@ -519,6 +566,16 @@ hm_adopt(Class cls, Protocol *protocol, const char *name)
 	}
 	if (!class_conformsToProtocol(cls, protocol) && !class_addProtocol(cls, protocol)) {
 		hm_print("class_addProtocol(%s, %s) refused\n", class_getName(cls), name);
+	}
+}
+
+static void
+hm_adopt_if_present(Class cls, const char *name)
+{
+	Protocol *protocol = objc_getProtocol(name);
+
+	if (protocol != NULL) {
+		hm_adopt(cls, protocol, name);
 	}
 }
 
@@ -4426,6 +4483,8 @@ hm_refuse_sampler(NSString *why)
 + (void)load
 {
 	hm_adopt(self, @protocol(MTLBuffer), "MTLBuffer");
+	hm_adopt_if_present(self, "MTLBufferSPI");
+	hm_adopt_if_present(self, "MTLResourceSPI");
 }
 
 HM_REFUSES_OUT_LOUD
@@ -5376,6 +5435,7 @@ hm_completion_ivar(void)
 + (void)load
 {
 	hm_adopt(self, @protocol(MTLCommandQueue), "MTLCommandQueue");
+	hm_adopt_if_present(self, "MTLCommandQueueSPI");
 }
 
 HM_REFUSES_OUT_LOUD
@@ -5539,6 +5599,9 @@ HM_REFUSES_OUT_LOUD
 	});
 }
 
+- (void)setResponsibleProcess:(int)pid { (void)pid; }
+- (void)setResponsibleTaskIDs:(const uint32_t *)taskIDs count:(uint32_t)count { (void)taskIDs; (void)count; }
+
 @end
 
 /* ============================================================================================================
@@ -5552,6 +5615,7 @@ HM_REFUSES_OUT_LOUD
 + (void)load
 {
 	hm_adopt(self, @protocol(MTLCommandBuffer), "MTLCommandBuffer");
+	hm_adopt_if_present(self, "MTLCommandBufferSPI");
 }
 
 HM_REFUSES_OUT_LOUD
@@ -6955,6 +7019,10 @@ hm_completed(hakios_metal_cb *cb, void *context)
 
 - (NSUInteger)protectionOptions { return _protectionOptions; }
 
+/* Sent by QuartzCore on iPadOS 26.1 to attribute render-server GPU work to client tasks; declared on IOGPUMetalCommandBuffer. */
+- (void)setResponsibleTaskIDs:(const uint32_t *)taskIDs count:(uint32_t)count { (void)taskIDs; (void)count; }
+- (void)setResponsibleProcess:(int)pid { (void)pid; }
+
 @end
 
 /* ============================================================================================================
@@ -6966,6 +7034,8 @@ hm_completed(hakios_metal_cb *cb, void *context)
 + (void)load
 {
 	hm_adopt(self, @protocol(MTLBlitCommandEncoder), "MTLBlitCommandEncoder");
+	hm_adopt_if_present(self, "MTLBlitCommandEncoderSPI");
+	hm_adopt_if_present(self, "MTLCommandEncoderSPI");
 }
 
 HM_REFUSES_OUT_LOUD
@@ -7421,6 +7491,8 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 + (void)load
 {
 	hm_adopt(self, @protocol(MTLComputeCommandEncoder), "MTLComputeCommandEncoder");
+	hm_adopt_if_present(self, "MTLComputeCommandEncoderSPI");
+	hm_adopt_if_present(self, "MTLCommandEncoderSPI");
 }
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
@@ -7436,7 +7508,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 - (void)forwardInvocation:(NSInvocation *)invocation
 {
 	hm_forward(self, invocation);
-	if (_refused[0] == '\0') {
+	if (hm_strict() && _refused[0] == '\0') {
 		snprintf(_refused, sizeof(_refused), "-%s was refused on this encoder", sel_getName([invocation selector]));
 	}
 }
@@ -8012,6 +8084,8 @@ hm_spec_off(void)
 + (void)load
 {
 	hm_adopt(self, @protocol(MTLRenderCommandEncoder), "MTLRenderCommandEncoder");
+	hm_adopt_if_present(self, "MTLRenderCommandEncoderSPI");
+	hm_adopt_if_present(self, "MTLCommandEncoderSPI");
 }
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
@@ -8027,7 +8101,7 @@ hm_spec_off(void)
 - (void)forwardInvocation:(NSInvocation *)invocation
 {
 	hm_forward(self, invocation);
-	if (_refused[0] == '\0') {
+	if (hm_strict() && _refused[0] == '\0') {
 		snprintf(_refused, sizeof(_refused), "-%s was refused on this encoder", sel_getName([invocation selector]));
 	}
 }
@@ -9154,6 +9228,8 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 + (void)load
 {
 	hm_adopt(self, @protocol(MTLParallelRenderCommandEncoder), "MTLParallelRenderCommandEncoder");
+	hm_adopt_if_present(self, "MTLParallelRenderCommandEncoderSPI");
+	hm_adopt_if_present(self, "MTLCommandEncoderSPI");
 }
 
 HM_REFUSES_OUT_LOUD

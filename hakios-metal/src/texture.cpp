@@ -267,6 +267,8 @@ const FormatInfo* fallbackFormatFor(PixelFormat format) {
     static constexpr FormatInfo kFallbackStencil8{PixelFormat(253), FMT6_8_UINT, 1, WZYX, false, false, kElemUint, "Stencil8(fallback)"};
     static constexpr FormatInfo kFallbackD24S8{PixelFormat(255), FMT6_32_FLOAT, 4, WZYX, false, false, kElemFloat, "Depth24Unorm_Stencil8(fallback)", true, true};
     static constexpr FormatInfo kFallbackX24S8{PixelFormat(262), FMT6_8_UINT, 1, WZYX, false, false, kElemUint, "X24_Stencil8(fallback)", true};
+    static constexpr FormatInfo kFallbackBGRA8{PixelFormat(550), FMT6_8_8_8_8_UNORM, 4, WXYZ, true, false, kElemFloat, "BGRA8Unorm_Lossless(fallback)"};
+    static constexpr FormatInfo kFallbackBGRA8Srgb{PixelFormat(551), FMT6_8_8_8_8_UNORM, 4, WXYZ, true, true, kElemFloat, "BGRA8Unorm_sRGB_Lossless(fallback)"};
     static constexpr FormatInfo kFallbackRGBA8{PixelFormat::kRGBA8Unorm, FMT6_8_8_8_8_UNORM, 4, WZYX, true, false, kElemFloat, "RGBA8Unorm(fallback)"};
 
     const uint32_t raw = uint32_t(format);
@@ -283,6 +285,8 @@ const FormatInfo* fallbackFormatFor(PixelFormat format) {
     case 253: chosen = &kFallbackStencil8; break;
     case 255: chosen = &kFallbackD24S8; break;         // Depth24Unorm_Stencil8 -> D32F_S8
     case 262: chosen = &kFallbackX24S8; break;         // X24_Stencil8 -> S8 tiled plane view
+    case 550: chosen = &kFallbackBGRA8; break;         // Apple lossless 32-bit BGRA8 ('&BGA') -> BGRA8Unorm WXYZ
+    case 551: chosen = &kFallbackBGRA8Srgb; break;     // Apple lossless 32-bit BGRA8 sRGB -> BGRA8Unorm_sRGB WXYZ
     default: chosen = &kFallbackRGBA8; break;
     }
     warnFallbackFormat(raw, *chosen);
@@ -1082,6 +1086,8 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
     struct FourCC { uint32_t code; uint32_t bytes; };
     static const FourCC kFourCCs[] = {
         {0x42475241u, 4},   // 'BGRA'
+        {0x26424741u, 4},   // '&BGA': kCVPixelFormatType_Lossless_32BGRA (4 bytes/pixel)
+        {0x26424738u, 4},   // '&BG8': lossless 32-bit BGRA variant
         {0x52474241u, 4},   // 'RGBA'
         {0x41524742u, 4},   // 'ARGB'
         {0x41424752u, 4},   // 'ABGR'
