@@ -316,6 +316,112 @@ set_setup_required_reason(id self, SEL selector, long reason)
 }
 
 /*
+ * ManagedConfiguration / LaunchServices first-boot livelock breaker (iPadOS 26.1):
+ * Without an MDM server or pre-migrated MCMeta.plist, BYSetupAssistantNeedsToRun blocks
+ * SpringBoard's main thread in -[MCProfileConnection checkIn] for ~120 s, and
+ * -[FBSApplicationLibrary _load] -> -[_LSApplicationState isRestricted] thrashes
+ * ___MCHasMigrated_block_invoke + clearAllValues across all app records for >200 s.
+ */
+static BOOL
+hk_return_no(__unused id self, __unused SEL selector)
+{
+	return NO;
+}
+
+static void
+hk_noop(__unused id self, __unused SEL selector)
+{
+}
+
+static void
+hk_mkdir_p(const char *dir)
+{
+	char tmp[1024];
+	size_t len = strlen(dir);
+
+	if (len == 0 || len >= sizeof(tmp)) {
+		return;
+	}
+	memcpy(tmp, dir, len + 1);
+	for (char *p = tmp + 1; *p != '\0'; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			(void)mkdir(tmp, 0755);
+			*p = '/';
+		}
+	}
+	(void)mkdir(tmp, 0755);
+}
+
+static void
+hk_seed_mc_meta_file(const char *path, const char *build)
+{
+	struct stat st;
+	const char *slash;
+	char xml[512];
+	int fd, n;
+
+	if (path == NULL || path[0] != '/' || (stat(path, &st) == 0 && st.st_size > 32)) {
+		return;
+	}
+	slash = strrchr(path, '/');
+	if (slash != NULL && slash > path) {
+		char parent[1024];
+		size_t plen = (size_t)(slash - path);
+
+		if (plen < sizeof(parent)) {
+			memcpy(parent, path, plen);
+			parent[plen] = '\0';
+			hk_mkdir_p(parent);
+		}
+	}
+	n = snprintf(xml, sizeof(xml),
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n"
+	    "<dict>\n"
+	    "\t<key>LastMigratedBuild</key>\n"
+	    "\t<string>%s</string>\n"
+	    "\t<key>LastMDMMigratedBuild</key>\n"
+	    "\t<string>%s</string>\n"
+	    "</dict>\n"
+	    "</plist>\n", build, build);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd >= 0) {
+		(void)write(fd, xml, (size_t)n);
+		close(fd);
+		say("hakios: seeded MCMeta.plist: %s (build %s)\n", path, build);
+	}
+}
+
+static void
+seed_mc_migrated(void)
+{
+	char build[32] = "23B85";
+	size_t bsz = sizeof(build) - 1;
+	static const char *const syms[] = { "MCSystemMetadataFilePath", "MCUserMetadataFilePath" };
+	static const char *const fallbacks[] = {
+		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/MCMeta.plist",
+		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/UserSettings/MCMeta.plist",
+		"/private/var/mobile/Library/ConfigurationProfiles/MCMeta.plist",
+	};
+
+	(void)sysctlbyname("kern.osversion", build, &bsz, NULL, 0);
+	for (unsigned i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
+		id (*fn)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, syms[i]);
+		id ns = fn != NULL ? fn() : NULL;
+		const char *cstr = ns != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(ns, sel_registerName("UTF8String")) : NULL;
+
+		if (cstr != NULL) {
+			hk_seed_mc_meta_file(cstr, build);
+		}
+	}
+	for (unsigned i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+		hk_seed_mc_meta_file(fallbacks[i], build);
+	}
+}
+
+/*
  * +[XBApplicationSnapshotManifestImpl _outputFormatForSnapshot:] chooses the file format of the picture
  * SpringBoard takes of an application that leaves the screen: 0 = PNG, 1 and 2 = ATX (an ASTC texture),
  * 3 = JPEG. A device with a wide colour display that can decode ASTC gets ATX, and Darwin compresses it on
@@ -2325,6 +2431,25 @@ hakios_on_image_added(const struct mach_header *header, intptr_t vmaddr_slide)
 	pthread_mutex_unlock(&g_wait_mutex);
 }
 
+static _Atomic uint32_t g_mainq_alive = 0;
+
+static void *
+startup_stall_watch(void *argument)
+{
+	thread_t mthread = (thread_t)(uintptr_t)argument;
+
+	for (unsigned step = 1; step <= 4; step++) {
+		sleep(15);
+		if (atomic_load_explicit(&g_mainq_alive, memory_order_acquire) != 0) {
+			break;
+		}
+		say("hakios: SpringBoard main queue still blocked at %us:\n", step * 15);
+		stall_say(mthread, (uint64_t)step * 15000ULL);
+	}
+	mach_port_deallocate(mach_task_self(), mthread);
+	return NULL;
+}
+
 /*
  * One-shot runtime & dlopen setup, executed at most once via pthread_once OUTSIDE both
  * g_install_mutex and dyld's add_image callback lock.
@@ -2334,6 +2459,7 @@ hakios_runtime_once_fn(void)
 {
 	int unlock_tok = 0, layers_tok = 0, switcher_tok = 0;
 
+	seed_mc_migrated();
 	accessibility_settings();
 	/*
 	 * The tweaks of the package manager's prefix, if one is installed: ElleKit's loader
@@ -2359,6 +2485,7 @@ hakios_runtime_once_fn(void)
 		SEL monitoring = sel_registerName("setBatteryMonitoringEnabled:");
 		id device = uidev ? ((id (*)(Class, SEL))objc_msgSend)(uidev, current) : nil;
 
+		atomic_store_explicit(&g_mainq_alive, 1, memory_order_release);
 		if (device && class_getInstanceMethod(object_getClass(device), monitoring)) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(device, monitoring, YES);
 		}
@@ -2375,6 +2502,10 @@ hakios_runtime_once_fn(void)
 		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
 		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
 		battery_post_notifications();
+	});
+
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		layers();
 	});
 
 	notify_register_dispatch("com.hakios.unlock", &unlock_tok, dispatch_get_main_queue(), ^(__unused int t) {
@@ -2509,7 +2640,7 @@ hakios_try_install_hooks(const char *reason, bool force_timeout)
 	if (!g_hooked_springboard &&
 	    (force_timeout || objc_getClass("SBLockdownManager") != NULL || objc_getClass("SpringBoard") != NULL)) {
 		IMP activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state);
-		IMP poster_switcher;
+		IMP poster_switcher, mc_setup, mc_cloud, mc_ci, mc_ci_if, ls_restr;
 
 		original_set_setup_required_reason = (void (*)(id, SEL, long))replace_method("SBSetupManager",
 		    "_setSetupRequiredReason:", 0x1c4cdd3a4UL, (IMP)set_setup_required_reason);
@@ -2519,11 +2650,21 @@ hakios_try_install_hooks(const char *reason, bool force_timeout)
 		    0x1c507e0fcUL, (IMP)poster_switcher_allowed);
 		original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
 		    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
+		mc_setup = replace_method("MCProfileConnection", "shouldShowSetupAssistant", 0, (IMP)hk_return_no);
+		mc_cloud = replace_method("MCProfileConnection", "shouldShowCloudConfigurationUI", 0, (IMP)hk_return_no);
+		mc_ci = replace_method("MCProfileConnection", "checkIn", 0, (IMP)hk_noop);
+		mc_ci_if = replace_method("MCProfileConnection", "checkInIfNeeded", 0, (IMP)hk_noop);
+		ls_restr = replace_method("_LSApplicationState", "isRestricted", 0, (IMP)hk_return_no);
 		cellular_aggregator_hook();
-		say("hakios: SpringBoard (%s): activation %s, setup assistant %s, the side button's long press %s, poster switcher %s\n",
+		say("hakios: SpringBoard (%s): activation %s, setup assistant %s, MC(%s/%s/%s/%s) LS(%s), side button %s, poster switcher %s\n",
 		    reason,
 		    activation ? "answered here" : "NOT replaced",
 		    original_set_setup_required_reason ? "refused" : "NOT replaced",
+		    mc_setup ? "ok" : "no",
+		    mc_cloud ? "ok" : "no",
+		    mc_ci ? "ok" : "no",
+		    mc_ci_if ? "ok" : "no",
+		    ls_restr ? "ok" : "no",
 		    original_lock_long_press ? "checked" : "NOT checked",
 		    poster_switcher ? "not offered" : "NOT withheld");
 		g_hooked_springboard = true;
@@ -2647,9 +2788,24 @@ hakios_springboard_init_once(void)
 		});
 		return;
 	}
+	if ((say_fd = open("/dev/console", O_WRONLY | O_NOCTTY)) < 0) {
+		say_fd = 2;
+	}
 	caenv();
 	pthread_once(&g_tb_once, hakios_init_timebase_once);
 	g_init_start_ns = hakios_mono_ns();
+	if (pthread_main_np() != 0) {
+		pthread_t sw;
+		thread_t mt = mach_thread_self();
+
+		main_stack_top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+		main_stack_bottom = main_stack_top - pthread_get_stacksize_np(pthread_self());
+		if (pthread_create(&sw, NULL, startup_stall_watch, (void *)(uintptr_t)mt) == 0) {
+			pthread_detach(sw);
+		} else {
+			mach_port_deallocate(mach_task_self(), mt);
+		}
+	}
 	if (!hakios_try_install_hooks("ctor", false)) {
 		pthread_t worker;
 

@@ -201,6 +201,20 @@ def setup_containers(root):
     os.chmod(shader_cache, 0o1777)
     print('shader cache ready:', shader_cache)
 
+    # Pre-seed ManagedConfiguration MCMeta.plist so MCHasMigrated() returns YES without waiting on profiled
+    mc_meta = {'LastMigratedBuild': BUILD, 'LastMDMMigratedBuild': BUILD}
+    for mc_rel in (
+        'private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles',
+        'private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/UserSettings',
+        'private/var/mobile/Library/ConfigurationProfiles',
+    ):
+        mc_dir = os.path.join(root, mc_rel)
+        os.makedirs(mc_dir, exist_ok=True)
+        chown_safe(mc_dir, MOBILE, MOBILE)
+        os.chmod(mc_dir, 0o755)
+        save(os.path.join(mc_dir, 'MCMeta.plist'), mc_meta, MOBILE, MOBILE, 0o644, plistlib.FMT_XML)
+    print('ManagedConfiguration MCMeta.plist seeded for build', BUILD)
+
     # Stage default per-device Adreno 610 Metal args and offline De-PAC helper into /redwood
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     metal_args_src = os.path.join(repo_root, 'devices/sapphire/metal.args')

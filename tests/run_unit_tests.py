@@ -1286,6 +1286,13 @@ class TestRootfsTweaksAndCryptex(unittest.TestCase):
         self.assertIn('FT3519T fw 0x2c zero-fills unused contact slots', txt108)
         self.assertIn('PRIV_DARKBOOT', txt108)
         self.assertIn('sweet_stage_inbox', txt108)
+        self.assertIn('kAKSGetConfiguration', txt108)
+
+        with open(os.path.join(REPO_ROOT, 'userland', 'src', 'inject_sb.c'), 'r', encoding='utf-8') as f:
+            inject_sb = f.read()
+        self.assertIn('seed_mc_migrated', inject_sb)
+        self.assertIn('shouldShowSetupAssistant', inject_sb)
+        self.assertIn('_LSApplicationState', inject_sb)
 
         with open(os.path.join(REPO_ROOT, 'userland', 'src', 'HakiosMetalCA.m'), 'r', encoding='utf-8') as f:
             hm_ca = f.read()
