@@ -232,7 +232,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
-@@ -2206,6 +2206,20 @@
+@@ -2206,6 +2206,21 @@
  		sr_map->lowest_unnestable_start = lowest_unnestable_addr;
  		vm_map_unlock(sr_map);
  	}
@@ -241,8 +241,9 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 +	 * iPadOS 26.1 arm64e DSC running with ptrauth_disabled=1: dyld4 rewrites
 +	 * pointers in the slid RW/DATA_CONST subcaches (.33.dylddata and up) on
 +	 * every process launch. Cap sr_pmap_nesting_size to lowest_unnestable_addr
-+	 * (32 MB L2 twig-aligned) so only read-only __TEXT subcaches are pmap-nested,
-+	 * eliminating two 32 MB vm_map_clip_unnest splits on every xpcproxy/daemon spawn.
++	 * (32 MB L2 twig-aligned relative offset from sr_base_address!) so only
++	 * read-only __TEXT subcaches are pmap-nested, eliminating two 32 MB
++	 * vm_map_clip_unnest splits + console spam on every xpcproxy/daemon spawn.
 +	 */
 +	if (lowest_unnestable_addr > 0 &&
 +	    shared_region->sr_pmap_nesting_start == shared_region->sr_base_address &&
@@ -253,3 +254,20 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  
  	vm_shared_region_lock();
  	assert(shared_region->sr_ref_count > 0);
+@@ -2492,6 +2507,7 @@
+ 	if (sr_size > 0) {
+ 		/* and there's some left to be mapped without pmap-nesting */
+ 		vmk_flags.vmkf_nested_pmap = false; /* no pmap nesting */
++		vmk_flags.vm_tag = VM_MEMORY_SHARED_PMAP;
+ 		target_address = sr_address + sr_offset;
+ 		mapping_size = sr_size;
+ 		kr = mach_vm_map_kernel(
+@@ -2499,7 +2515,7 @@
+ 			vm_sanitize_wrap_addr_ref(&target_address),
+ 			mapping_size,
+ 			0,
+-			VM_MAP_KERNEL_FLAGS_FIXED(),
++			vmk_flags,
+ 			sr_handle,
+ 			sr_offset,
+ 			TRUE,
