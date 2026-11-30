@@ -2478,18 +2478,23 @@ hm_make_target_device_arch(uint32_t sub, uint32_t ver)
 {
 	/* (hakios) only allowed processes are shown the device: others find pipeline libraries made for Apple's GPUs
 	 * with no default.metallib beside them and abort, while SpringBoard using Metal breaks cross-process
-	 * MTLSharedEvent sync with backboardd (newSharedEventHandle returns nil) stalling compositor swaps.
-	 * Boot-arg metal_all=1: all processes. Allowlist: backboardd (window server), iconservicesagent (icon ASTC). */
+	 * MTLSharedEvent sync with backboardd (newSharedEventHandle returns nil) stalling compositor swaps, and
+	 * iconservicesagent asserts on GPU readback / Liquid Glass pipelines, stalling SpringBoard's main thread
+	 * on synchronous IconServices XPC. Hiding Metal from iconservicesagent drops it cleanly to CoreGraphics/CPU.
+	 * Boot-arg metal_all=1: all processes; metal_icons=1: opt-in iconservicesagent. Default: backboardd alone. */
 	{
-		static int all = -1;
+		static int all = -1, icons = -1;
 		const char *name = getprogname();
 
 		if (all < 0) {
 			all = hm_metal_arg_bool("metal_all", NO);
 		}
+		if (icons < 0) {
+			icons = hm_metal_arg_bool("metal_icons", NO);
+		}
 		if (!all && (name == NULL ||
 		             (strcmp(name, "backboardd") != 0 &&
-		              strcmp(name, "iconservicesagent") != 0))) {
+		              !(icons && strcmp(name, "iconservicesagent") == 0)))) {
 			HM_ONCE("%s is not shown the device: the window server alone is (metal_all=1: every process)\n", name ? name : "?");
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}

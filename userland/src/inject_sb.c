@@ -2786,22 +2786,85 @@ startup_stall_watch(void *argument)
  * g_install_mutex and dyld's add_image callback lock.
  */
 static void
+hk_force_ui_invalidate_after_wake(void)
+{
+	id app = SEND(id, objc_getClass("UIApplication"), "sharedApplication");
+	id windows = app != nil ? SEND(id, app, "windows") : nil;
+	unsigned long count = windows != nil ? SEND(unsigned long, windows, "count") : 0;
+
+	for (unsigned long i = 0; i < count; i++) {
+		id w = ((id (*)(id, SEL, unsigned long))objc_msgSend)(windows, sel_registerName("objectAtIndex:"), i);
+		if (w == nil) continue;
+		id layer = RESPONDS(w, "layer") ? SEND(id, w, "layer") : nil;
+		if (layer != nil) {
+			if (RESPONDS(layer, "setNeedsDisplay")) SEND(void, layer, "setNeedsDisplay");
+			if (RESPONDS(layer, "setNeedsLayout")) SEND(void, layer, "setNeedsLayout");
+		}
+		if (RESPONDS(w, "setNeedsLayout")) SEND(void, w, "setNeedsLayout");
+	}
+	Class ca_txn = objc_getClass("CATransaction");
+	if (ca_txn != nil && class_respondsToSelector(object_getClass(ca_txn), sel_registerName("flush"))) {
+		SEND(void, ca_txn, "flush");
+	}
+}
+
+static void
+hk_start_wake_commit_watch(void)
+{
+	static dispatch_source_t wake_timer;
+	if (wake_timer != NULL) {
+		return;
+	}
+	wake_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	if (wake_timer == NULL) {
+		return;
+	}
+	dispatch_source_set_timer(wake_timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+	    200 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+	dispatch_source_set_event_handler(wake_timer, ^{
+		static int prev_blanked = 0;
+		Class bl = objc_getClass("SBBacklightController");
+		id shared = (bl != nil && class_respondsToSelector(object_getClass(bl), sel_registerName("sharedInstanceIfExists"))) ?
+		    SEND(id, bl, "sharedInstanceIfExists") : nil;
+		int blanked = 0;
+		if (shared != nil && RESPONDS(shared, "screenIsOff")) {
+			blanked = SEND(BOOL, shared, "screenIsOff") ? 1 : 0;
+		} else if (shared != nil && RESPONDS(shared, "backlightState")) {
+			long st = SEND(long, shared, "backlightState");
+			blanked = (st == 0 || st == 3) ? 1 : 0;
+		}
+		if (prev_blanked && !blanked) {
+			say("hakios: wake detected -> forcing full CoverSheet/SpringBoard CA commit\n");
+			hk_force_ui_invalidate_after_wake();
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				hk_force_ui_invalidate_after_wake();
+			});
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				hk_force_ui_invalidate_after_wake();
+			});
+		}
+		prev_blanked = blanked;
+	});
+	dispatch_resume(wake_timer);
+}
+
+static void
 hakios_runtime_once_fn(void)
 {
 	int unlock_tok = 0, layers_tok = 0, switcher_tok = 0;
 
-	seed_mc_migrated();
-	accessibility_settings();
-	/*
-	 * The tweaks of the package manager's prefix, if one is installed: ElleKit's loader
-	 * (/var/jb/usr/lib/TweakLoader.dylib) reads /var/jb/usr/lib/TweakInject and opens the tweaks
-	 * whose Filter names this process. The kernel could insert it as well (etc/inject.conf), but
-	 * only one inserted library per program is reliable here, and SpringBoard's is this one; so
-	 * this one opens it, the way a jailbreak's own hook does.
-	 */
-	load_tweaks();
-	plain_vibrancy();
-	ui_lite();
+	/* Never perform synchronous UFS/SystemGroup directory walks on SpringBoard's main/ctor thread:
+	 * run MCMeta seeding asynchronously on a low-priority background queue while toolsd also seeds it. */
+	dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+		seed_mc_migrated();
+	});
+	dispatch_async(dispatch_get_main_queue(), ^{
+		accessibility_settings();
+		load_tweaks();
+		plain_vibrancy();
+		ui_lite();
+		hk_start_wake_commit_watch();
+	});
 	wallpaper_cache();
 	wallpaper_freeze();
 
