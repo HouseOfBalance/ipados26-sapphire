@@ -44,7 +44,15 @@ diff --git a/iokit/Kernel/arm/hid/IOHIDEvent.cpp b/iokit/Kernel/arm/hid/IOHIDEve
 diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
 --- a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
 +++ b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
-@@ -65,6 +65,8 @@
+@@ -26,6 +26,7 @@
+ #define _IOKIT_HID_IOHIDEVENTSERVICEQUEUE_H
+ 
+ #include <IOKit/IOSharedDataQueue.h>
++#include <IOKit/IODataQueueShared.h>
+ 
+ enum {
+     kIOHIDEventServiceQueueOptionNotificationForce = 0x1,
+@@ -65,6 +66,8 @@
      virtual Boolean enqueueEvent(IOHIDEvent * event);
  
      virtual IOMemoryDescriptor *getMemoryDescriptor(void) APPLE_KEXT_OVERRIDE;
