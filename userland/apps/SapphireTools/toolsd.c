@@ -667,9 +667,83 @@ static void run_cmd_bounded(const char *bin, char *const argv[], int timeout_ms)
     (void)waitpid(pid, &st, 0);
 }
 
+static void write_disabled_plist_once(void) {
+    /* launchd reads this override DB at boot; written directly so it works even without launchctl */
+    static const char *const kLabels[] = {
+        "com.apple.fairplayd.A2", "com.apple.fairplayd", "com.apple.networking.wifip2pd",
+        "com.apple.wifip2pd", "com.apple.watchdogd", "com.apple.PerfPowerServices",
+        "com.apple.email.maild", "com.apple.remotemanagementd", "com.apple.assistantd",
+        "com.apple.imagent", "com.apple.MessagesBlastDoorService",
+        "com.apple.siri.sirittsd", "com.apple.textunderstandingd", "com.apple.searchd",
+        "com.apple.spotlightknowledged", "com.apple.mediaanalysisd", "com.apple.photoanalysisd",
+        "com.apple.CloudTelemetryService", "com.apple.modelmanagerd", "com.apple.voicebankingd",
+        "com.apple.biomesyncd", "com.apple.IntelligencePlatformComputeService",
+        "com.apple.FitnessIntelligence", "com.apple.momentsd", "com.apple.weatherd",
+        NULL
+    };
+    const char *dir = "/private/var/db/com.apple.xpc.launchd";
+    const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+    const char *marker = "/private/var/db/.hakios-disabled-plist-v2";
+    struct stat st;
+    if (stat(marker, &st) == 0) return;
+    (void)mkdir(dir, 0755);
+    /* keep what is already there (root-tweaks seeds labels too): XML is merged, binary is left alone */
+    char *old = NULL;
+    size_t old_len = 0;
+    int rfd = open(path, O_RDONLY);
+    if (rfd >= 0) {
+        struct stat rs;
+        if (fstat(rfd, &rs) == 0 && rs.st_size > 0 && rs.st_size < (1 << 20)) {
+            old = malloc((size_t)rs.st_size + 1);
+            if (old) {
+                ssize_t got = read(rfd, old, (size_t)rs.st_size);
+                old_len = got > 0 ? (size_t)got : 0;
+                old[old_len] = '\0';
+            }
+        }
+        close(rfd);
+    }
+    if (old && old_len && strncmp(old, "bplist", 6) == 0) { free(old); return; }
+    char *tail = NULL;
+    if (old && old_len) {
+        tail = strstr(old, "</dict>");
+        for (char *p = tail; p && (p = strstr(p + 1, "</dict>")); ) tail = p;
+        if (!tail) { free(old); return; }
+    }
+    int fd = open("/private/var/db/com.apple.xpc.launchd/disabled.plist.new",
+                  O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { free(old); return; }
+    const char *head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n";
+    if (tail) write_all(fd, old, (size_t)(tail - old));
+    else write_all(fd, head, strlen(head));
+    for (int i = 0; kLabels[i]; i++) {
+        char line[160];
+        snprintf(line, sizeof(line), "<key>%s</key>", kLabels[i]);
+        if (old && strstr(old, line)) continue;
+        int n = snprintf(line, sizeof(line), "\t<key>%s</key>\n\t<true/>\n", kLabels[i]);
+        if (n > 0) write_all(fd, line, (size_t)n);
+    }
+    if (tail) write_all(fd, tail, strlen(tail));
+    else write_all(fd, "</dict>\n</plist>\n", 17);
+    close(fd);
+    free(old);
+    if (rename("/private/var/db/com.apple.xpc.launchd/disabled.plist.new", path) == 0) {
+        int m = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (m >= 0) close(m);
+    }
+}
+
 static void quiet_crashloop_daemons_once(void) {
-    const char *lctl = access("/bin/launchctl", X_OK) == 0 ? "/bin/launchctl" :
-                       (access("/sbin/launchctl", X_OK) == 0 ? "/sbin/launchctl" : NULL);
+    write_disabled_plist_once();
+    static const char *const kLctl[] = {
+        "/var/jb/usr/bin/launchctl", "/usr/bin/launchctl", "/bin/launchctl",
+        "/sbin/launchctl", "/var/jb/bin/launchctl", NULL
+    };
+    const char *lctl = NULL;
+    for (int i = 0; kLctl[i]; i++)
+        if (access(kLctl[i], X_OK) == 0) { lctl = kLctl[i]; break; }
     if (!lctl) return;
 
     static const char *const kNoisyJobs[] = {
@@ -683,10 +757,12 @@ static void quiet_crashloop_daemons_once(void) {
         "system/com.apple.remotemanagementd",
         "system/com.apple.assistantd",
         "system/com.apple.imagent",
-        "system/com.apple.bluetoothd",
+        "system/com.apple.MessagesBlastDoorService",
+        "system/com.apple.textunderstandingd",
+        "system/com.apple.biomesyncd",
         NULL
     };
-    const char *marker = "/private/var/db/.hakios-quiet-daemons-v1";
+    const char *marker = "/private/var/db/.hakios-quiet-daemons-v2";
     struct stat st;
     bool need_disable = (stat(marker, &st) != 0);
 

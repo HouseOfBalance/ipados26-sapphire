@@ -511,7 +511,8 @@ TEST(sampler_words_follow_galliums_encoding_of_metals_descriptor) {
             CHECK_EQ((cs.words[0] & A6XX_TEX_SAMP_0_XY_MIN__MASK) >> A6XX_TEX_SAMP_0_XY_MIN__SHIFT, uint32_t(A6XX_TEX_CUBIC));
             CHECK_EQ((cs.words[0] & A6XX_TEX_SAMP_0_XY_MAG__MASK) >> A6XX_TEX_SAMP_0_XY_MAG__SHIFT, uint32_t(A6XX_TEX_CUBIC));
         } else {
-            CHECK(has(refusedSampler(c), "bicubic (2) is not supported"));
+            CHECK(makeSampler(c, &cs, &cwhy));
+            CHECK_EQ((cs.words[0] & A6XX_TEX_SAMP_0_XY_MIN__MASK) >> A6XX_TEX_SAMP_0_XY_MIN__SHIFT, uint32_t(A6XX_TEX_LINEAR));
         }
     }
     d = SamplerDesc{};

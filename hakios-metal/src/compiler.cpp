@@ -589,6 +589,34 @@ bool lowerUclz(nir_builder* b, nir_instr* instr, void*) {
     return true;
 }
 
+// ir3's create_cov serves conversions only from 8-, 16- and 32-bit sources; a 1-bit (boolean) or 64-bit integer
+// source reaches ir3_context_error("invalid src bit size") and traps the process -- iconservicesagent, compiling
+// fa16dhmha4 on every icon request (Boot #10, 6 traps). The source is narrowed to 32 bits here first: a boolean as
+// 0/1 (0/-1 for a signed source), a 64-bit integer as its low half (Metal's ulong values in icon shaders are indices).
+bool lowerOddConvSrc(nir_builder* b, nir_instr* instr, void*) {
+    if (instr->type != nir_instr_type_alu) return false;
+    nir_alu_instr* alu = nir_instr_as_alu(instr);
+    const nir_op_info& info = nir_op_infos[alu->op];
+    if (!info.is_conversion || info.num_inputs != 1) return false;
+    const unsigned bits = alu->src[0].src.ssa->bit_size;
+    if (bits != 1 && bits != 64) return false;
+    const nir_alu_type base = nir_alu_type_get_base_type(info.input_types[0]);
+    if (bits == 64 && base == nir_type_float) return false;
+    b->cursor = nir_before_instr(instr);
+    nir_def* x = nir_ssa_for_alu_src(b, alu, 0);
+    nir_def* n;
+    if (bits == 1) {
+        n = nir_b2i32(b, x);
+        if (base == nir_type_int) n = nir_ineg(b, n);
+    } else {
+        n = nir_unpack_64_2x32_split_x(b, x);
+    }
+    nir_def* r = nir_build_alu1(b, alu->op, n);
+    if (r->bit_size != alu->def.bit_size) return false;
+    nir_def_replace(&alu->def, r);
+    return true;
+}
+
 bool lowerHalfDerivative(nir_builder* b, nir_intrinsic_instr* intr, void*) {
     switch (intr->intrinsic) {
     case nir_intrinsic_ddx: case nir_intrinsic_ddx_fine: case nir_intrinsic_ddx_coarse:
@@ -739,8 +767,10 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     ir3_shader_nir_options nirOptions{};
     nir_shader_intrinsics_pass(nir, lowerHalfDerivative, nir_metadata_control_flow, nullptr);
     nir_shader_instructions_pass(nir, lowerUclz, nir_metadata_control_flow, nullptr);
+    nir_shader_instructions_pass(nir, lowerOddConvSrc, nir_metadata_control_flow, nullptr);
     ir3_nir_lower_io_to_temporaries(nir);
     ir3_finalize_nir(compiler, &nirOptions, nir);
+    nir_shader_instructions_pass(nir, lowerOddConvSrc, nir_metadata_control_flow, nullptr);
     if (!lowerFbRead(nir, t.fbTargets, why)) return false;
 
     t.shader = static_cast<ir3_shader*>(rzalloc_size(nullptr, sizeof(ir3_shader)));
@@ -748,6 +778,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     t.shader->type = nir->info.stage;
     t.shader->nir = nir;
     ir3_nir_post_finalize(t.shader);
+    nir_shader_instructions_pass(nir, lowerOddConvSrc, nir_metadata_control_flow, nullptr);
     // (and what the widening left -- f2f16 of an f2f32 -- folded as ir3's own passes leave nothing to fold: its variant
     // lowering asserts that the loop has no more to do)
     if (nir_shader_intrinsics_pass(nir, widenHalfVarying, nir_metadata_control_flow, nullptr)) {
