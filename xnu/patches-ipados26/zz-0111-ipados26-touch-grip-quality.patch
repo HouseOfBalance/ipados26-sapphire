@@ -1,0 +1,234 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -31,6 +31,7 @@
+ #include "IOHIDUsageTables.h"
+ 
+ extern "C" uint64_t mach_absolute_time(void);
++extern "C" void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -385,11 +386,28 @@
+  * app-switcher gesture.
+  */
+ #define SWEET_TOUCH_EDGE_PX 48
++/*
++ * Grip rejection (boot-arg sweethid_grip=0 turns it off). Boot #17 logged contacts that began at x=0 or x=1079
++ * in the middle of the panel's height ("touch 1 down at 0,2007 edge", "touch 2 down at 1079,1435 edge") while
++ * the phone was only held: the FocalTech IC reports a gripping palm as an ordinary finger. A second, stationary
++ * UITouch on the window makes every single-finger UITapGestureRecognizer fail, while swipes (which do not care)
++ * still work -- which is what the 2 -> 266 GPU frames in L3559..3575 showed. A contact that begins in the
++ * left/right grip band, away from the corners and the bottom home-gesture zone, is held back: it becomes a
++ * finger only if it travels SWEET_GRIP_SWIPE_PX within SWEET_GRIP_MS (an edge swipe); otherwise it is a palm,
++ * and is never dispatched.
++ */
++#define SWEET_GRIP_PX           8
++#define SWEET_GRIP_Y0           250
++#define SWEET_GRIP_Y1           2150
++#define SWEET_GRIP_MS           150
++#define SWEET_GRIP_SWIPE_PX     40
++enum { kGripNone = 0, kGripPending = 1, kGripPalm = 2 };
+ class SweetHIDTouch : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDTouch);
+ public:
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void touch(int finger, bool down, int x, int y);
++	void resetContacts(void);
+ protected:
+ 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Digitizer; }
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
+@@ -399,6 +417,10 @@
+ 	int fLogicalW, fLogicalH, fOffX, fOffY;
+ 	bool fDown[SWEET_TOUCH_FINGERS];
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
++	uint8_t fGrip[SWEET_TOUCH_FINGERS];
++	uint64_t fGripT[SWEET_TOUCH_FINGERS];
++	int fGripX[SWEET_TOUCH_FINGERS], fGripY[SWEET_TOUCH_FINGERS];
++	bool fGripOn;
+ 	UInt32 fGen;
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+ 	IOFixed fY[SWEET_TOUCH_FINGERS];
+@@ -466,6 +488,9 @@
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = native ? 1080 : 1125;
+ 	fLogicalH = native ? 2400 : 2436;
++	int grip = 1;
++	PE_parse_boot_argn("sweethid_grip", &grip, sizeof(grip));
++	fGripOn = grip != 0;
+ 	fOffX = ((fLogicalW - 1080) / 2) & ~3;           /* as SweetFramebuffer.cpp */
+ 	fOffY = (fLogicalH - 2400) / 2;
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+@@ -492,6 +517,45 @@
+ 	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
+ 
+ 	IOLockLock(fLock);
++	bool forceEdge = false;
++	if (fGripOn) {
++		if (down && fGrip[finger] == kGripNone && !fDown[finger]) {
++			if ((x <= SWEET_GRIP_PX || x >= 1079 - SWEET_GRIP_PX) && y >= SWEET_GRIP_Y0 && y <= SWEET_GRIP_Y1) {
++				fGrip[finger] = kGripPending;
++				fGripT[finger] = now;
++				fGripX[finger] = x;
++				fGripY[finger] = y;
++				IOLockUnlock(fLock);
++				return;
++			}
++		} else if (fGrip[finger] == kGripPending) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(now - fGripT[finger], &ns);
++			int dx = x - fGripX[finger], dy = y - fGripY[finger];
++			dx = dx < 0 ? -dx : dx;
++			dy = dy < 0 ? -dy : dy;
++			if (down && (dx >= SWEET_GRIP_SWIPE_PX || dy >= SWEET_GRIP_SWIPE_PX) && ns < SWEET_GRIP_MS * 1000000ULL) {
++				fGrip[finger] = kGripNone;      /* an edge swipe: a finger that began at the edge */
++				forceEdge = true;
++			} else {
++				if (down) {
++					fGrip[finger] = kGripPalm;
++					IOLog("SWEET HID: touch %d at %d,%d is a palm (grip band, %u ms), ignored\n", finger,
++					    fGripX[finger], fGripY[finger], (unsigned)(ns / 1000000ULL));
++				} else {
++					fGrip[finger] = kGripNone;
++				}
++				IOLockUnlock(fLock);
++				return;
++			}
++		} else if (fGrip[finger] == kGripPalm) {
++			if (!down) {
++				fGrip[finger] = kGripNone;
++			}
++			IOLockUnlock(fLock);
++			return;
++		}
++	}
+ 	bool was = fDown[finger];
+ 	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+ 	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+@@ -503,7 +567,7 @@
+ 	}
+ 	if (!was && down) {
+ 		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX || forceEdge;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
+@@ -523,8 +587,10 @@
+ 		}
+ 		IOFixed fx = (i == finger && down) ? nx : fX[i];
+ 		IOFixed fy = (i == finger && down) ? ny : fY[i];
+-		IOHIDEvent *child = IOHIDEvent::digitizerEvent(now, (UInt32)i + 2, kIOHIDDigitizerTransducerTypeFinger,
+-		    d, d ? 1 : 0, fx, fy);
++		/* quality, density and irregularity 1.0 as the touch firmware of Apple's panels reports a finger; radii 5 mm */
++		IOHIDEvent *child = IOHIDEvent::digitizerEventWithQualityOrientation(now, (UInt32)i + 2,
++		    kIOHIDDigitizerTransducerTypeFinger, d, d ? 1 : 0, fx, fy, 0, 0, 0, 0,
++		    1 << 16, 1 << 16, 1 << 16, 5 << 16, 5 << 16, 0);
+ 		if (!child) {
+ 			continue;
+ 		}
+@@ -564,7 +630,7 @@
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerRange, any);
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerTouch, any);
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, cmask);
+-	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
++	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, 0);     /* IOHIDEventDriver leaves the hand collection's at 0 */
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerChildEventMask, childMask);
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated, 1);
+ 	collection->setIntegerValue(kIOHIDEventFieldIsBuiltIn, 1);
+@@ -579,6 +645,30 @@
+ 	collection->release();
+ }
+ 
++/*
++ * The event system has activated the service (registerNotificationPort): what was held before is forgotten, so a
++ * finger still on the glass starts a fresh stroke with its next frame instead of an "up" with no "down".
++ */
++void
++SweetHIDTouch::resetContacts(void)
++{
++	IOLockLock(fLock);
++	for (int i = 0; i < SWEET_TOUCH_FINGERS; i++) {
++		fDown[i] = false;
++		fEdge[i] = false;
++		fGrip[i] = kGripNone;
++	}
++	IOLockUnlock(fLock);
++}
++
++extern "C" void
++sweet_hid_activated(IOService *owner)
++{
++	if (gSweetTouch && owner == (IOService *)gSweetTouch) {
++		gSweetTouch->resetContacts();
++	}
++}
++
+ /* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
+ extern "C" void
+ sweet_hid_key(int key, int down)
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+@@ -33,6 +33,8 @@
+ #include "IOHIDFamilyTrace.h"
+ #include <pexpert/pexpert.h>
+ 
++extern "C" void sweet_hid_activated(IOService *owner);	/* SweetHID.cpp */
++
+ #define kQueueSizeMin   0
+ #define SWEET_HID_LOG   1
+ #if SWEET_HID_LOG
+@@ -136,13 +138,24 @@
+ 
+ IOReturn IOHIDEventServiceUserClient::registerNotificationPortGated(mach_port_t port, UInt32 type __unused, UInt32 refCon __unused)
+ {
++    bool first = (_queuePort == MACH_PORT_NULL) && (port != MACH_PORT_NULL);
++
+     releaseNotificationPort(_queuePort);
+     _queuePort = port;
+-    
++
+     if (_queue) {
++        /*
++         * SWEET (boot #18): nothing is queued before the event system has activated the service, so the
++         * queue is empty here and setNotificationPort() sends no stale wake-up. Boot #17 filled the 16 KiB
++         * queue with 48 contact frames (head 0, tail 16304) in the 9 s between open and this call.
++         */
+         _queue->setNotificationPort(port);
+     }
+-    
++    if (first && _owner) {
++        /* contacts held since before activation are forgotten: their next frame is a fresh "down" */
++        sweet_hid_activated(_owner);
++    }
++
+     return kIOReturnSuccess;
+ }
+ 
+@@ -620,7 +633,13 @@
+         OSObject *k;
+         while (it && (k = it->getNextObject())) {
+             OSSymbol *s = OSDynamicCast(OSSymbol, k);
+-            SHLOG("%s setProperties key %s\n", _owner ? _owner->getName() : "?", s ? s->getCStringNoCopy() : "?");
++            OSObject *v = s ? d->getObject(s) : NULL;
++            OSNumber *n = OSDynamicCast(OSNumber, v);
++            OSString *str = OSDynamicCast(OSString, v);
++            OSBoolean *b = OSDynamicCast(OSBoolean, v);
++            SHLOG("%s setProperties key %s num=%lld str=%s bool=%d\n", _owner ? _owner->getName() : "?",
++                s ? s->getCStringNoCopy() : "?", n ? (long long)n->unsigned64BitValue() : -1LL,
++                str ? str->getCStringNoCopy() : "-", b ? (b->getValue() ? 1 : 0) : -1);
+         }
+         OSSafeReleaseNULL(it);
+     }
+@@ -641,6 +660,10 @@
+     if (!_queue || _state != kUserClientStateOpen) {
+         return;
+     }
++    /* SWEET: no consumer yet (IOHIDEventServicePlugin -activate has not registered its port): drop, do not buffer */
++    if (_queuePort == MACH_PORT_NULL) {
++        return;
++    }
+ 
+ #if 0
+     if (event && (event->getLatency(kMillisecondScale) > 500)) {
