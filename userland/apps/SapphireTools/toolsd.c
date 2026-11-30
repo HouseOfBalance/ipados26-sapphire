@@ -715,11 +715,15 @@ static void write_disabled_plist_once(void) {
         "com.apple.diagnosticextensionsd", "com.apple.wirelessinsightsd", "com.apple.watchpresenced",
         "com.apple.eyereliefd", "com.apple.findmy.findmybeaconingd", "com.apple.tvremoted",
         "com.apple.betaenrollmentd", "com.apple.fitcored", "com.apple.pipelined",
+        "com.apple.cloudd", "com.apple.searchpartyd", "com.apple.siriknowledged",
+        "com.apple.gamed", "com.apple.appstored", "com.apple.triald",
+        "com.apple.suggestd", "com.apple.biomed", "com.apple.momentslited",
+        "com.apple.analyticsd", "com.apple.softwareupdated",
         NULL
     };
     const char *dir = "/private/var/db/com.apple.xpc.launchd";
     const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
-    const char *marker = "/private/var/db/.hakios-disabled-plist-v4";
+    const char *marker = "/private/var/db/.hakios-disabled-plist-v5";
     struct stat st;
     if (stat(marker, &st) == 0) return;
     (void)mkdir("/private/var/db", 0755);
@@ -805,9 +809,23 @@ static void quiet_crashloop_daemons_once(void) {
         "system/com.apple.coresymbolicationd",
         "system/com.apple.textunderstandingd",
         "system/com.apple.biomesyncd",
+        "system/com.apple.cloudd",
+        "user/501/com.apple.cloudd",
+        "system/com.apple.searchpartyd",
+        "user/501/com.apple.searchpartyd",
+        "user/501/com.apple.siriknowledged",
+        "user/501/com.apple.gamed",
+        "system/com.apple.appstored",
+        "user/501/com.apple.appstored",
+        "system/com.apple.triald",
+        "user/501/com.apple.triald",
+        "user/501/com.apple.suggestd",
+        "system/com.apple.biomed",
+        "user/501/com.apple.biomed",
+        "user/501/com.apple.momentslited",
         NULL
     };
-    const char *marker = "/private/var/db/.hakios-quiet-daemons-v3";
+    const char *marker = "/private/var/db/.hakios-quiet-daemons-v4";
     struct stat st;
     bool need_disable = (stat(marker, &st) != 0);
 

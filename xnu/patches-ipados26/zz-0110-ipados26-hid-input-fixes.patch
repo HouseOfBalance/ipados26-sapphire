@@ -1,0 +1,264 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -135,6 +135,7 @@
+ #define SWEET_FB_MAX_NITS               500     /* IOMFBBrightnessLevel at panel DBV 0x7ff */
+ #define SWEET_FB_NOTIFY_TYPES           16
+ #define SWEET_FB_NOTIFY_FRAME_INFO      2
++#define SWEET_FB_NOTIFY_DISPLAY_REFRESH 3
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+@@ -795,6 +796,7 @@
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 		client->notify(SWEET_FB_NOTIFY_FRAME_INFO, values, 6);
++		client->notify(SWEET_FB_NOTIFY_DISPLAY_REFRESH, values, 6);
+ 	}
+ 	if (fb->fIntf1 != NULL && (count % (5 * fb->fRateHz)) == 0) {
+ 		uint32_t frames = fb->fIntf1[(0x800 + 0x0ac) / 4];
+@@ -2219,8 +2221,9 @@
+ 				IOLockUnlock(fFB->fLock);
+ 				char name[32];
+ 				proc_selfname(name, sizeof(name));
+-				IOLog("SWEET FB: %s notifications type %u %s\n", name, type,
+-				    args->scalarInput[0] ? "on" : "off");
++				IOLog("SWEET FB: %s notifications type %u %s (s3=0x%llx)\n", name, type,
++				    args->scalarInput[0] ? "on" : "off",
++				    args->scalarInputCount >= 4 ? (unsigned long long)args->scalarInput[3] : 0ULL);
+ 			}
+ 		}
+ 		break;
+diff --git a/iokit/Kernel/arm/hid/IOHIDEvent.cpp b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
+--- a/iokit/Kernel/arm/hid/IOHIDEvent.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
+@@ -1422,6 +1422,8 @@
+     } else {
+         _children->setObject(childEvent);
+     }
++    /* SWEET: userland (_IOHIDEventCreateWithBytesHelper) rebuilds the tree from depth */
++    childEvent->_data->depth = _data->depth + 1;
+ }
+ 
+ //==============================================================================
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
+@@ -65,6 +65,8 @@
+     virtual Boolean enqueueEvent(IOHIDEvent * event);
+ 
+     virtual IOMemoryDescriptor *getMemoryDescriptor(void) APPLE_KEXT_OVERRIDE;
++    UInt32 getHeadForDebug(void) { return dataQueue ? dataQueue->head : 0; }
++    UInt32 getTailForDebug(void) { return dataQueue ? dataQueue->tail : 0; }
+     virtual void setNotificationPort(mach_port_t port) APPLE_KEXT_OVERRIDE;
+     virtual bool serialize(OSSerialize * serializer) const APPLE_KEXT_OVERRIDE;
+ 
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+@@ -34,6 +34,12 @@
+ #include <pexpert/pexpert.h>
+ 
+ #define kQueueSizeMin   0
++#define SWEET_HID_LOG   1
++#if SWEET_HID_LOG
++#define SHLOG(...) IOLog("SWEET HIDUC: " __VA_ARGS__)
++#else
++#define SHLOG(...) do {} while (0)
++#endif
+ #define kQueueSizeFake  128
+ #define kQueueSizeMax   16384
+ #define kEventSizeMax   131072 // 128KB
+@@ -119,6 +125,7 @@
+     
+     require_action(!isInactive(), exit, result=kIOReturnOffline);
+     
++    SHLOG("%s registerNotificationPort port=%p type=%u refCon=%u\n", _owner ? _owner->getName() : "?", (void *)port, (unsigned)type, (unsigned)refCon);
+     result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::registerNotificationPortGated), port, (void *)(intptr_t)type);
+     
+ exit:
+@@ -153,6 +160,8 @@
+     require_action(!isInactive(), exit, result=kIOReturnOffline);
+     
+     result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::clientMemoryForTypeGated), options, memory);
++    SHLOG("%s clientMemoryForType type=%u -> 0x%x len=%llu\n", _owner ? _owner->getName() : "?", (unsigned)type, result,
++        (result == kIOReturnSuccess && memory && *memory) ? (unsigned long long)(*memory)->getLength() : 0ULL);
+   
+ exit:
+   
+@@ -201,6 +210,12 @@
+     IOReturn result;
+ 
+     result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::externalMethodGated), &gatedArguments);
++    {
++        static uint32_t n;
++        if (n++ < 64) {
++            SHLOG("%s externalMethod sel %u -> 0x%x\n", _owner ? _owner->getName() : "?", selector, result);
++        }
++    }
+ 
+     return result;
+ }
+@@ -287,6 +302,10 @@
+         }
+     }
+ 
++    // SWEET: always notify. The "only when head == tail" rule stalls the queue for good if a
++    // single wake-up message is ever lost (port not yet registered, send timed out).
++    qOptions |= kIOHIDEventServiceQueueOptionNotificationForce;
++
+     // Use property for queue size, if it exists.
+     object = provider->copyProperty(kIOHIDEventServiceQueueSize);
+     num = OSDynamicCast(OSNumber, object);
+@@ -594,6 +613,18 @@
+ //==============================================================================
+ IOReturn IOHIDEventServiceUserClient::setProperties( OSObject * properties )
+ {
++#if SWEET_HID_LOG
++    OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++    if (d) {
++        OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
++        OSObject *k;
++        while (it && (k = it->getNextObject())) {
++            OSSymbol *s = OSDynamicCast(OSSymbol, k);
++            SHLOG("%s setProperties key %s\n", _owner ? _owner->getName() : "?", s ? s->getCStringNoCopy() : "?");
++        }
++        OSSafeReleaseNULL(it);
++    }
++#endif
+     return _owner ? _owner->setProperties(properties) : kIOReturnOffline;
+ }
+ 
+@@ -631,7 +662,13 @@
+         ++_eventCount;
+         _lastEventTime = mach_continuous_time();
+         _lastEventType = event->getType();
++        UInt32 h0 = _queue->getHeadForDebug(), t0 = _queue->getTailForDebug();
+         Boolean result = _queue->enqueueEvent(event);
++        if (_eventCount <= 64 || result == false) {
++            SHLOG("%s enqueue #%llu type %u len %u -> %d head %u/%u tail %u/%u port=%p\n", _owner ? _owner->getName() : "?",
++                _eventCount, (unsigned)event->getType(), (unsigned)event->getLength(), (int)result,
++                h0, _queue->getHeadForDebug(), t0, _queue->getTailForDebug(), (void *)_queuePort);
++        }
+         if (result == false) {
+             _lastDroppedEventTime = _lastEventTime;
+             ++_droppedEventCount;
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -20,6 +20,7 @@
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
+ 
+ #include "IOHIDEventService.h"
+@@ -243,8 +244,36 @@
+ IOReturn
+ IOHIDEventService::setProperties(OSObject *properties)
+ {
+-	/* The event system pushes its settings here; nothing to configure. */
+-	return OSDynamicCast(OSDictionary, properties) ? kIOReturnSuccess : kIOReturnBadArgument;
++	OSDictionary *in = OSDynamicCast(OSDictionary, properties);
++	if (!in) {
++		return kIOReturnBadArgument;
++	}
++	/*
++	 * SWEET: IOHIDEventServicePlugin -propertyForKey: reads "HIDEventServiceProperties" before
++	 * anything else, so what the event system sets (DisplayUUID, ...) has to be read back from there.
++	 * Mirrored on the top level for IORegistryEntrySearchCFProperty lookups.
++	 */
++	OSDictionary *store = OSDictionary::withCapacity(8);
++	OSDictionary *old = OSDynamicCast(OSDictionary, copyProperty("HIDEventServiceProperties"));
++	if (store) {
++		if (old) {
++			store->merge(old);
++		}
++		store->merge(in);
++		setProperty("HIDEventServiceProperties", store);
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(in);
++		OSObject *k;
++		while (it && (k = it->getNextObject())) {
++			OSSymbol *s = OSDynamicCast(OSSymbol, k);
++			if (s) {
++				setProperty(s, in->getObject(s));
++			}
++		}
++		OSSafeReleaseNULL(it);
++		store->release();
++	}
++	OSSafeReleaseNULL(old);
++	return kIOReturnSuccess;
+ }
+ 
+ UInt32
+@@ -370,6 +399,7 @@
+ 	int fLogicalW, fLogicalH, fOffX, fOffY;
+ 	bool fDown[SWEET_TOUCH_FINGERS];
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
++	UInt32 fGen;
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+ 	IOFixed fY[SWEET_TOUCH_FINGERS];
+ };
+@@ -399,7 +429,7 @@
+ void
+ SweetHIDButtons::key(UInt32 usage, bool down)
+ {
+-	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Consumer, usage, down);
++	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Consumer, usage, down, kIOHIDEventOptionIsBuiltIn);
+ 
+ 	if (event) {
+ 		IOLog("SWEET HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
+@@ -484,6 +514,8 @@
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerCollection, TRUE);
+ 
+ 	UInt32 cmask = 0;
++	UInt32 childMask = 0;
++	fGen++;
+ 	for (int i = 0; i < SWEET_TOUCH_FINGERS; i++) {
+ 		bool d = (i == finger) ? down : fDown[i];
+ 		if (i != finger && !d) {
+@@ -508,13 +540,18 @@
+ 				mask |= kIOHIDDigitizerEventIdentity;
+ 			}
+ 		}
+-		child->setIntegerValue(kIOHIDEventFieldDigitizerIndex, i);
++		/* SWEET: backboardd logs "ignoring zero touchID": the path index is 1-based */
++		child->setIntegerValue(kIOHIDEventFieldDigitizerIndex, i + 1);
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerIdentity, i + 2);
++		child->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated, 1);
++		child->setIntegerValue(kIOHIDEventFieldIsBuiltIn, 1);
++		child->setIntegerValue(kIOHIDEventFieldDigitizerGenerationCount, fGen);
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerTouch, d);
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, mask);
+ 		collection->appendChild(child);
+ 		child->release();
+ 		cmask |= mask;
++		childMask |= mask;
+ 		any |= d;
+ 	}
+ 	fDown[finger] = down;
+@@ -528,6 +565,10 @@
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerTouch, any);
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, cmask);
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
++	collection->setIntegerValue(kIOHIDEventFieldDigitizerChildEventMask, childMask);
++	collection->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated, 1);
++	collection->setIntegerValue(kIOHIDEventFieldIsBuiltIn, 1);
++	collection->setIntegerValue(kIOHIDEventFieldDigitizerGenerationCount, fGen);
+ 	IOLockUnlock(fLock);
+ 
+ 	if (was != down) {
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -1969,7 +1969,7 @@
+ 				 * sub map, to log any unexpected unnesting below
+ 				 * that address (see log_unnest_badness()).
+ 				 */
+-				if ((mappings[i].sms_init_prot & VM_PROT_WRITE) &&
++				if ((mappings[i].sms_max_prot & VM_PROT_WRITE) &&
+ 				    sr_map->is_nested_map &&
+ 				    (lowest_unnestable_addr == 0 ||
+ 				    (target_address < lowest_unnestable_addr))) {

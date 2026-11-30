@@ -45,6 +45,15 @@ DISABLED_DAEMON_SUBSTRINGS = (
     'com.apple.remotemanagementd',
     'com.apple.assistantd',
     'com.apple.imagent',
+    'com.apple.cloudd',
+    'com.apple.searchpartyd',
+    'com.apple.siriknowledged',
+    'com.apple.gamed',
+    'com.apple.appstored',
+    'com.apple.triald',
+    'com.apple.suggestd',
+    'com.apple.biomed',
+    'com.apple.momentslited',
 )
 
 
