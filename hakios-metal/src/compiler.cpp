@@ -469,13 +469,22 @@ bool zeroLayerSample(nir_builder* b, nir_intrinsic_instr* in, void* data) {
 // 16-bit store_output is widened, and a fragment stage's 16-bit input is read at 32 bits and narrowed, the VPC holding
 // 32 bits on both sides. The fixture writer (tools/mesa/ir3-dump.patch: widen_half_varyings) runs the same pass.
 bool widenHalfVarying(nir_builder* b, nir_intrinsic_instr* intr, void*) {
-    const bool store = intr->intrinsic == nir_intrinsic_store_output && b->shader->info.stage == MESA_SHADER_VERTEX;
+    const bool vsStore = intr->intrinsic == nir_intrinsic_store_output && b->shader->info.stage == MESA_SHADER_VERTEX;
+    const bool fsIntStore = intr->intrinsic == nir_intrinsic_store_output && b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+                            nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) != nir_type_float;
     const bool load = (intr->intrinsic == nir_intrinsic_load_interpolated_input || intr->intrinsic == nir_intrinsic_load_input) &&
                       b->shader->info.stage == MESA_SHADER_FRAGMENT;
-    if (store) {
+    if (vsStore || fsIntStore) {
         if (nir_src_bit_size(intr->src[0]) != 16) return false;
         const nir_alu_type t = nir_intrinsic_src_type(intr);
-        const nir_alu_type base = nir_alu_type_get_base_type(t);
+        nir_alu_type base = nir_alu_type_get_base_type(t);
+        if (fsIntStore) {
+            // air_to_nir.c make_io_var types every 16-bit integer output (including ushort2 in brim_init_lph / brim_jump_lph)
+            // as GLSL_TYPE_INT16, and HakiosMetal only serves unsigned integer colour render targets (kElemUint: R16Uint,
+            // RG16Uint, RGBA16Uint -- compiler.cpp:987). Widening with u2u32 allocates a full 32-bit rN register without
+            // SP_FS_OUTPUT_REG_HALF_PRECISION and keeps 0xffff jump-flood sentinels as 65535 instead of sign-extending to -1.
+            base = nir_type_uint;
+        }
         b->cursor = nir_before_instr(&intr->instr);
         nir_def* w = base == nir_type_float ? nir_f2f32(b, intr->src[0].ssa) : base == nir_type_int ? nir_i2i32(b, intr->src[0].ssa) : nir_u2u32(b, intr->src[0].ssa);
         nir_src_rewrite(&intr->src[0], w);
@@ -1329,7 +1338,7 @@ struct CacheReader {
     }
 };
 constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
-constexpr const char kShaderCacheAbiVersion[] = "hakios-air-ir3-v26.2";
+constexpr const char kShaderCacheAbiVersion[] = "hakios-air-ir3-v26.3";
 // What the compiler is, for the cache's key: the Makefile's hash of this file, the driver's headers and the Mesa
 // archives linked in (HAKIOS_METAL_CACHE_BUILD), so that a stage compiled before stays good across a rebuild of the
 // library that changed nothing of the compiler -- with __DATE__ and __TIME__ every rebuild of the plug-in (any file

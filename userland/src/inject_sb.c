@@ -76,7 +76,10 @@ say(const char *format, ...)
 	if (n > (int)sizeof(line) - 1) {
 		n = sizeof(line) - 1;
 	}
-	write(say_fd, line, (size_t)n);
+	if (write(say_fd, line, (size_t)n) < 0 && say_fd != 2) {
+		say_fd = 2;
+		(void)write(2, line, (size_t)n);
+	}
 }
 
 /*
@@ -1247,6 +1250,77 @@ lock_long_press(id self, SEL selector, id recognizer)
 
 #define UNLOCK_SOURCE_COVER_SHEET       24      /* what the lock screen itself passes */
 
+static void (*original_app_send_event)(id self, SEL selector, id event);
+static _Atomic uint32_t g_touch_diag_logged;
+
+static void
+hk_app_send_event(id self, SEL selector, id event)
+{
+	if (event != NULL && atomic_load_explicit(&g_touch_diag_logged, memory_order_relaxed) < 32) {
+		long etype = RESPONDS(event, "type") ? SEND(long, event, "type") : -1;
+		if (etype == 0 && RESPONDS(event, "allTouches")) {
+			id all = SEND(id, event, "allTouches");
+			id objs = (all != NULL && RESPONDS(all, "allObjects")) ? SEND(id, all, "allObjects") : NULL;
+			unsigned long cnt = (objs != NULL && RESPONDS(objs, "count")) ? SEND(unsigned long, objs, "count") : 0;
+			for (unsigned long i = 0; i < cnt; i++) {
+				id t = ((id (*)(id, SEL, unsigned long))objc_msgSend)(objs, sel_registerName("objectAtIndex:"), i);
+				long phase = (t != NULL && RESPONDS(t, "phase")) ? SEND(long, t, "phase") : -1;
+				/* Log Began (0), Ended (3), Cancelled (4) */
+				if (phase == 0 || phase == 3 || phase == 4) {
+					uint32_t seq = atomic_fetch_add_explicit(&g_touch_diag_logged, 1, memory_order_relaxed);
+					if (seq < 32) {
+						id win = RESPONDS(t, "window") ? SEND(id, t, "window") : NULL;
+						id vw = RESPONDS(t, "view") ? SEND(id, t, "view") : NULL;
+						unsigned long taps = RESPONDS(t, "tapCount") ? SEND(unsigned long, t, "tapCount") : 0;
+						CGPoint pt = RESPONDS(t, "locationInView:") ?
+						    ((CGPoint (*)(id, SEL, id))objc_msgSend)(t, sel_registerName("locationInView:"), nil) :
+						    (CGPoint){ -1.0, -1.0 };
+						double wlvl = (win != NULL && RESPONDS(win, "windowLevel")) ? SEND(double, win, "windowLevel") : -1.0;
+						BOOL wuie = (win != NULL && RESPONDS(win, "isUserInteractionEnabled")) ?
+						    SEND(BOOL, win, "isUserInteractionEnabled") : NO;
+						id grs = RESPONDS(t, "gestureRecognizers") ? SEND(id, t, "gestureRecognizers") : NULL;
+						unsigned long ngr = (grs != NULL && RESPONDS(grs, "count")) ? SEND(unsigned long, grs, "count") : 0;
+						id gr0 = (ngr > 0) ? ((id (*)(id, SEL, unsigned long))objc_msgSend)(grs, sel_registerName("objectAtIndex:"), 0) : NULL;
+						say("hakios: TOUCH #%u phase=%ld taps=%lu n=%lu loc=(%.1f,%.1f) win=%s(lvl=%.1f,uie=%d) view=%s grs=%lu(%s)\n",
+						    seq + 1, phase, taps, cnt, pt.x, pt.y,
+						    win ? object_getClassName(win) : "nil", wlvl, wuie ? 1 : 0,
+						    vw ? object_getClassName(vw) : "nil",
+						    ngr, gr0 ? object_getClassName(gr0) : "-");
+					}
+				}
+			}
+		}
+	}
+	if (original_app_send_event != NULL) {
+		original_app_send_event(self, selector, event);
+	}
+}
+
+static void
+hk_dismiss_coversheet_if_presented(const char *tag)
+{
+	Class csm_cls = objc_getClass("SBCoverSheetPresentationManager");
+	id csm = (csm_cls != NULL && class_respondsToSelector(object_getClass(csm_cls), sel_registerName("sharedInstance"))) ?
+	    SEND(id, csm_cls, "sharedInstance") : NULL;
+	Class lsm_cls = objc_getClass("SBLockScreenManager");
+	id lsm = (lsm_cls != NULL && class_respondsToSelector(object_getClass(lsm_cls), sel_registerName("sharedInstance"))) ?
+	    SEND(id, lsm_cls, "sharedInstance") : NULL;
+	BOOL locked = (lsm != NULL && RESPONDS(lsm, "isUILocked")) ? SEND(BOOL, lsm, "isUILocked") : NO;
+	BOOL presented = (csm != NULL && RESPONDS(csm, "isVisible")) ? SEND(BOOL, csm, "isVisible") :
+	    ((csm != NULL && RESPONDS(csm, "isPresented")) ? SEND(BOOL, csm, "isPresented") : NO);
+
+	say("hakios: coversheet(%s): lsm=%p locked=%d csm=%p visible/presented=%d\n",
+	    tag, (void *)lsm, locked ? 1 : 0, (void *)csm, presented ? 1 : 0);
+
+	if (csm != NULL && !locked && presented) {
+		SEL set_vis = sel_registerName("setCoverSheetPresented:animated:withCompletion:");
+		if (class_respondsToSelector(object_getClass(csm), set_vis)) {
+			((void (*)(id, SEL, BOOL, BOOL, id))objc_msgSend)(csm, set_vis, NO, NO, nil);
+			say("hakios: coversheet(%s): forced setCoverSheetPresented:NO\n", tag);
+		}
+	}
+}
+
 static void
 unlock(void)
 {
@@ -1254,6 +1328,11 @@ unlock(void)
 	SEL shared = sel_registerName("sharedInstance"), locked = sel_registerName("isUILocked");
 	SEL unlock_ui = sel_registerName("unlockUIFromSource:withOptions:");
 	id manager;
+	struct stat ist;
+
+	say("hakios: IconState.plist exists=%d DesiredIconState=%d\n",
+	    stat("/private/var/mobile/Library/SpringBoard/IconState.plist", &ist) == 0 ? (int)ist.st_size : -1,
+	    stat("/private/var/mobile/Library/SpringBoard/DesiredIconState.plist", &ist) == 0 ? (int)ist.st_size : -1);
 
 	if (cls == NULL || class_getClassMethod(cls, shared) == NULL || class_getInstanceMethod(cls, locked) == NULL ||
 	    class_getInstanceMethod(cls, unlock_ui) == NULL) {
@@ -1267,9 +1346,14 @@ unlock(void)
 		say("hakios: unlock: not locked\n");
 	} else {
 		BOOL done = ((BOOL (*)(id, SEL, long, id))objc_msgSend)(manager, unlock_ui, UNLOCK_SOURCE_COVER_SHEET, NULL);
-
-		say("hakios: unlock: asked, answer %d\n", done);
+		if (!done) {
+			/* Fallback source 17 (programmatic / system) on iPadOS 26 if CoverSheet source 24 is rejected */
+			done = ((BOOL (*)(id, SEL, long, id))objc_msgSend)(manager, unlock_ui, 17, NULL);
+		}
+		say("hakios: unlock: asked, answer %d (locked now=%d)\n", done,
+		    ((BOOL (*)(id, SEL))objc_msgSend)(manager, locked) ? 1 : 0);
 	}
+	hk_dismiss_coversheet_if_presented("unlock");
 }
 
 /*
@@ -2165,6 +2249,35 @@ web_views(id view, int depth)
 }
 
 static void
+hk_windows_summary(const char *tag)
+{
+	Class window = objc_getClass("UIWindow");
+	SEL all = sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+	id windows = window && class_getClassMethod(window, all) ? ((id (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(window, all, 1, 1) : NULL;
+	id screen = SEND(id, objc_getClass("UIScreen"), "mainScreen");
+	struct { double x, y, w, h; } sb = screen && RESPONDS(screen, "bounds") ?
+	    SEND(typeof(sb), screen, "bounds") : (typeof(sb)){ 0, 0, -1, -1 };
+	double sc = screen && RESPONDS(screen, "scale") ? SEND(double, screen, "scale") : -1.0;
+	long cnt = windows ? SEND(long, windows, "count") : 0L;
+
+	say("hakios: wins(%s): %ld visible windows | mainScreen=%.0fx%.0f@%.1fx\n",
+	    tag, cnt, sb.w, sb.h, sc);
+	for (long i = 0; i < cnt && i < 24; i++) {
+		id w = SEND1(id, windows, "objectAtIndex:", long, i);
+		struct { double x, y, w, h; } fr = RESPONDS(w, "frame") ?
+		    SEND(typeof(fr), w, "frame") : (typeof(fr)){ 0, 0, 0, 0 };
+		double lvl = RESPONDS(w, "windowLevel") ? SEND(double, w, "windowLevel") : -1.0;
+		BOOL uie = RESPONDS(w, "isUserInteractionEnabled") ? SEND(BOOL, w, "isUserInteractionEnabled") : NO;
+		BOOL key = RESPONDS(w, "isKeyWindow") ? SEND(BOOL, w, "isKeyWindow") : NO;
+		double alpha = RESPONDS(w, "alpha") ? SEND(double, w, "alpha") : -1.0;
+		id rvc = RESPONDS(w, "rootViewController") ? SEND(id, w, "rootViewController") : NULL;
+		say("hakios: wins(%s)[%ld]: %s lvl=%.1f frame=(%.0f,%.0f %.0fx%.0f) uie=%d key=%d alpha=%.2f rvc=%s\n",
+		    tag, i, object_getClassName(w), lvl, fr.x, fr.y, fr.w, fr.h,
+		    uie ? 1 : 0, key ? 1 : 0, alpha, rvc ? object_getClassName(rvc) : "-");
+	}
+}
+
+static void
 layers(void)
 {
 	Class window = objc_getClass("UIWindow");
@@ -2899,7 +3012,12 @@ hakios_runtime_once_fn(void)
 	});
 
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		layers();
+		hk_dismiss_coversheet_if_presented("15s");
+		hk_windows_summary("15s");
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		unlock();
+		hk_windows_summary("25s");
 	});
 
 	notify_register_dispatch("com.hakios.unlock", &unlock_tok, dispatch_get_main_queue(), ^(__unused int t) {
@@ -2969,6 +3087,7 @@ hakios_try_install_hooks(const char *reason, bool force_timeout)
 	if (!g_hooked_uikit &&
 	    (force_timeout || (objc_getClass("UIDevice") != NULL && objc_getClass("UIApplication") != NULL))) {
 		status_bar_fallback_is_split();
+		original_app_send_event = (void (*)(id, SEL, id))replace_method("UIApplication", "sendEvent:", 0, (IMP)hk_app_send_event);
 		/*
 		 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
 		 * hooking them here in the SpringBoard process covers both the status bar and any app that
@@ -3184,9 +3303,7 @@ hakios_springboard_init_once(void)
 		});
 		return;
 	}
-	if ((say_fd = open("/dev/console", O_WRONLY | O_NOCTTY)) < 0) {
-		say_fd = 2;
-	}
+	say_fd = 2;
 	caenv();
 	pthread_once(&g_tb_once, hakios_init_timebase_once);
 	g_init_start_ns = hakios_mono_ns();
