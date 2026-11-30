@@ -1,23 +1,7 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -135,6 +135,7 @@
- #define SWEET_FB_MAX_NITS               500     /* IOMFBBrightnessLevel at panel DBV 0x7ff */
- #define SWEET_FB_NOTIFY_TYPES           16
- #define SWEET_FB_NOTIFY_FRAME_INFO      2
-+#define SWEET_FB_NOTIFY_DISPLAY_REFRESH 3
- #define SWEET_FB_NOTIFY_VSYNC           5
- #define SWEET_FB_VSYNC_US               16667
- #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
-@@ -795,6 +796,7 @@
- 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
- 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
- 		client->notify(SWEET_FB_NOTIFY_FRAME_INFO, values, 6);
-+		client->notify(SWEET_FB_NOTIFY_DISPLAY_REFRESH, values, 6);
- 	}
- 	if (fb->fIntf1 != NULL && (count % (5 * fb->fRateHz)) == 0) {
- 		uint32_t frames = fb->fIntf1[(0x800 + 0x0ac) / 4];
-@@ -2219,8 +2221,9 @@
+@@ -2219,8 +2219,9 @@
  				IOLockUnlock(fFB->fLock);
  				char name[32];
  				proc_selfname(name, sizeof(name));
