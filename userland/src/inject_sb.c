@@ -1249,6 +1249,10 @@ lock_long_press(id self, SEL selector, id recognizer)
 /* ---- remote control ------------------------------------------------------------------------------ */
 
 #define UNLOCK_SOURCE_COVER_SHEET       24      /* what the lock screen itself passes */
+#define SEND(type, object, name)        ((type (*)(id, SEL))objc_msgSend)((id)(object), sel_registerName(name))
+#define RESPONDS(object, name)          ((object) != NULL && class_respondsToSelector(object_getClass((id)(object)), sel_registerName(name)))
+#define SEND1(type, object, name, argument_type, argument) \
+	((type (*)(id, SEL, argument_type))objc_msgSend)((id)(object), sel_registerName(name), argument)
 
 static void (*original_app_send_event)(id self, SEL selector, id event);
 static _Atomic uint32_t g_touch_diag_logged;
@@ -1300,10 +1304,10 @@ static void
 hk_dismiss_coversheet_if_presented(const char *tag)
 {
 	Class csm_cls = objc_getClass("SBCoverSheetPresentationManager");
-	id csm = (csm_cls != NULL && class_respondsToSelector(object_getClass(csm_cls), sel_registerName("sharedInstance"))) ?
+	id csm = (csm_cls != NULL && class_getClassMethod(csm_cls, sel_registerName("sharedInstance")) != NULL) ?
 	    SEND(id, csm_cls, "sharedInstance") : NULL;
 	Class lsm_cls = objc_getClass("SBLockScreenManager");
-	id lsm = (lsm_cls != NULL && class_respondsToSelector(object_getClass(lsm_cls), sel_registerName("sharedInstance"))) ?
+	id lsm = (lsm_cls != NULL && class_getClassMethod(lsm_cls, sel_registerName("sharedInstance")) != NULL) ?
 	    SEND(id, lsm_cls, "sharedInstance") : NULL;
 	BOOL locked = (lsm != NULL && RESPONDS(lsm, "isUILocked")) ? SEND(BOOL, lsm, "isUILocked") : NO;
 	BOOL presented = (csm != NULL && RESPONDS(csm, "isVisible")) ? SEND(BOOL, csm, "isVisible") :
@@ -1386,11 +1390,6 @@ poster_switcher_allowed(__unused id self, __unused SEL selector, id *explanation
  * the compositing filter, the mask. That is where a picture that comes out wrong on one renderer
  * and right on another is described: the same description goes to both.
  */
-#define SEND(type, object, name)        ((type (*)(id, SEL))objc_msgSend)((id)(object), sel_registerName(name))
-#define RESPONDS(object, name)       ((object) != NULL && class_respondsToSelector(object_getClass((id)(object)), sel_registerName(name)))
-#define SEND1(type, object, name, argument_type, argument) \
-	((type (*)(id, SEL, argument_type))objc_msgSend)((id)(object), sel_registerName(name), argument)
-
 static const char *layers_of = "";               /* in another program than SpringBoard: " of" and its name */
 
 static const char *
