@@ -631,6 +631,11 @@ static void sync_pmic_rtc_clock(void) {
 }
 
 static void install_staged_bt_fw_and_defaults(void) {
+    int one = 1;
+    (void)sysctlbyname("kern.sweet_tap_wake", NULL, NULL, &one, sizeof(one));
+    const char max_cmd[] = "max";
+    (void)sysctlbyname("kern.sweet_cpufreq", NULL, NULL, max_cmd, sizeof(max_cmd));
+
     (void)mkdir("/var/root", 0755);
     (void)mkdir("/var/root/btfw", 0755);
     sync_pmic_rtc_clock();
@@ -638,11 +643,6 @@ static void install_staged_bt_fw_and_defaults(void) {
     copy_if_present("/var/tmp/apnv11.bin",   "/var/root/btfw/apnv11.bin");
     copy_if_present("/var/tmp/apbtfw10.tlv", "/var/root/btfw/apbtfw10.tlv");
     copy_if_present("/var/tmp/apnv10.bin",   "/var/root/btfw/apnv10.bin");
-
-    int one = 1;
-    (void)sysctlbyname("kern.sweet_tap_wake", NULL, NULL, &one, sizeof(one));
-    const char max_cmd[] = "max";
-    (void)sysctlbyname("kern.sweet_cpufreq", NULL, NULL, max_cmd, sizeof(max_cmd));
 }
 
 static void run_cmd_bounded(const char *bin, char *const argv[], int timeout_ms) {
@@ -667,6 +667,35 @@ static void run_cmd_bounded(const char *bin, char *const argv[], int timeout_ms)
     (void)waitpid(pid, &st, 0);
 }
 
+static void seed_installcoordination_dirs(void) {
+    static const char *const kInstallDirs[] = {
+        "/private/var/installd",
+        "/private/var/installd/Library",
+        "/private/var/installd/Library/Caches",
+        "/private/var/installd/Library/Caches/com.apple.mobile.installd.staging",
+        "/private/var/installd/Library/Logs",
+        "/private/var/installd/Library/Logs/MobileInstallation",
+        "/private/var/installd/Library/MobileInstallation",
+        "/private/var/installd/Library/MobileInstallation/BackedUpState",
+        "/private/var/mobile/Library/Logs",
+        "/private/var/mobile/Library/Logs/InstallCoordination",
+        "/private/var/mobile/Library/MobileInstallation",
+        "/private/var/mobile/Library/Application Support",
+        "/private/var/mobile/Library/Application Support/InstallCoordination",
+        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.installcoordinationd",
+        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.installcoordinationd/Library",
+        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.installcoordinationd/Library/InstallCoordination",
+        "/private/var/containers/Data/System/com.apple.installcoordinationd",
+        "/private/var/containers/Data/System/com.apple.installcoordinationd/Library",
+        "/private/var/containers/Data/System/com.apple.installcoordinationd/Library/InstallCoordination",
+        NULL
+    };
+    for (int i = 0; kInstallDirs[i]; i++) {
+        mkdir_p_mobile(kInstallDirs[i]);
+        (void)chmod(kInstallDirs[i], 0777);
+    }
+}
+
 static void write_disabled_plist_once(void) {
     /* launchd reads this override DB at boot; written directly so it works even without launchctl */
     static const char *const kLabels[] = {
@@ -674,6 +703,8 @@ static void write_disabled_plist_once(void) {
         "com.apple.wifip2pd", "com.apple.watchdogd", "com.apple.PerfPowerServices",
         "com.apple.email.maild", "com.apple.remotemanagementd", "com.apple.assistantd",
         "com.apple.imagent", "com.apple.MessagesBlastDoorService",
+        "com.apple.managedappdistributiond", "com.apple.installcoordinationd",
+        "com.apple.ReportCrash", "com.apple.ReportCrash.Jetsam", "com.apple.coresymbolicationd",
         "com.apple.siri.sirittsd", "com.apple.textunderstandingd", "com.apple.searchd",
         "com.apple.spotlightknowledged", "com.apple.mediaanalysisd", "com.apple.photoanalysisd",
         "com.apple.CloudTelemetryService", "com.apple.modelmanagerd", "com.apple.voicebankingd",
@@ -683,7 +714,7 @@ static void write_disabled_plist_once(void) {
     };
     const char *dir = "/private/var/db/com.apple.xpc.launchd";
     const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
-    const char *marker = "/private/var/db/.hakios-disabled-plist-v2";
+    const char *marker = "/private/var/db/.hakios-disabled-plist-v3";
     struct stat st;
     if (stat(marker, &st) == 0) return;
     (void)mkdir(dir, 0755);
@@ -758,26 +789,34 @@ static void quiet_crashloop_daemons_once(void) {
         "system/com.apple.assistantd",
         "system/com.apple.imagent",
         "system/com.apple.MessagesBlastDoorService",
+        "user/501/com.apple.MessagesBlastDoorService",
+        "system/com.apple.managedappdistributiond",
+        "user/501/com.apple.managedappdistributiond",
+        "system/com.apple.installcoordinationd",
+        "user/501/com.apple.installcoordinationd",
+        "system/com.apple.ReportCrash",
+        "user/501/com.apple.ReportCrash",
+        "system/com.apple.coresymbolicationd",
         "system/com.apple.textunderstandingd",
         "system/com.apple.biomesyncd",
         NULL
     };
-    const char *marker = "/private/var/db/.hakios-quiet-daemons-v2";
+    const char *marker = "/private/var/db/.hakios-quiet-daemons-v3";
     struct stat st;
     bool need_disable = (stat(marker, &st) != 0);
 
     for (int i = 0; kNoisyJobs[i]; i++) {
         if (need_disable) {
             char *dis_argv[] = { (char *)lctl, "disable", (char *)kNoisyJobs[i], NULL };
-            run_cmd_bounded(lctl, dis_argv, 400);
+            run_cmd_bounded(lctl, dis_argv, 250);
         }
         char *out_argv[] = { (char *)lctl, "bootout", (char *)kNoisyJobs[i], NULL };
-        run_cmd_bounded(lctl, out_argv, 400);
+        run_cmd_bounded(lctl, out_argv, 250);
     }
     if (need_disable) {
         int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
-            write_all(fd, "v1\n", 3);
+            write_all(fd, "v3\n", 3);
             close(fd);
         }
     }
@@ -796,9 +835,11 @@ static void *boot_maint_thread(void *arg) {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    /* Boost Gold cluster to 2803 MHz and enable tap-to-wake immediately before any I/O */
+    install_staged_bt_fw_and_defaults();
+    seed_installcoordination_dirs();
     seed_mc_meta_everywhere();
     purge_stale_icon_caches_once();
-    install_staged_bt_fw_and_defaults();
 
     pthread_t bg_tid;
     if (pthread_create(&bg_tid, NULL, boot_maint_thread, NULL) == 0) {

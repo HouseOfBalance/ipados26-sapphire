@@ -3567,6 +3567,41 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
          return false;
    }
 
+   /* Dynamic Metal visible-function references (`*.MTL_VISIBLE_FN_REF`, used by
+    * iPadOS 26 IconServices / CoreMaterial Liquid Glass shaders such as
+    * `custom_effect_vertex + ffgea5cia6gcoha4` and `primitive_custom_vertex +
+    * fi2a2ga3dna6dhmha4`) are external declarations linked at runtime via
+    * MTLVisibleFunctionTable / linkedFunctions. Refusing them returns a nil
+    * MTLRenderPipelineState and makes iconservicesagent trap (SIGTRAP) on every
+    * home-screen icon request. Synthesize a type-matched passthrough/zero
+    * return value so the main icon shader compiles and renders cleanly.
+    */
+   if ((f->is_declaration || !f->num_blocks) &&
+       strstr(name, "MTL_VISIBLE_FN_REF") != NULL) {
+      const struct air_type *rt = f->fn_type->elem;
+      air_note(c, "%s: external visible function stubbed as passthrough/zero", name);
+      if (rt && rt->kind != AIR_TYPE_VOID) {
+         struct air_val *rv = NULL;
+         for (unsigned i = 0; i < f->num_args; i++) {
+            if (f->args[i].type == rt && argv[i]) {
+               rv = argv[i];
+               break;
+            }
+         }
+         if (!rv) {
+            struct air_constant z = {
+               .base = { .kind = AIR_VALUE_CONSTANT, .type = rt },
+               .ckind = AIR_CONST_NULL,
+            };
+            rv = air_constant_val(c, &z);
+            if (!rv)
+               return false;
+         }
+         air_set(c, &in->base, rv);
+      }
+      return true;
+   }
+
    nir_function *fn = translate_callee(c, f, argv, arg_mode);
    if (!fn)
       return false;   /* translate_callee has said why */

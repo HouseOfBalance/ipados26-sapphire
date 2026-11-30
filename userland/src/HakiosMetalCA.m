@@ -3578,7 +3578,7 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 	}
 	if ([[[d vertexLinkedFunctions] functions] count] != 0 || [[[d vertexLinkedFunctions] binaryFunctions] count] != 0 ||
 	    [[[d fragmentLinkedFunctions] functions] count] != 0 || [[[d fragmentLinkedFunctions] binaryFunctions] count] != 0) {
-		return @"linked functions (dynamic linking, visible functions) are not served; each stage is one module compiled whole";
+		HM_ONCE("a render pipeline descriptor carries linked/visible functions; external visible refs are stubbed inline\n");
 	}
 	if ([[d vertexPreloadedLibraries] count] != 0 || [[d fragmentPreloadedLibraries] count] != 0) {
 		return @"preloaded dynamic libraries are not served";
