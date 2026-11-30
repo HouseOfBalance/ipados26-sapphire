@@ -1,0 +1,255 @@
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -9204,6 +9204,21 @@
+     #pragma unused(jetsam_reason)
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * launchd (pid 1) calls MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK on
++	 * itself at boot; when pid 1 is not enrolled in a Jetsam limit bucket on
++	 * this port, returning EINVAL causes noisy retry/error handling.
++	 */
++	if (args->command == MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK &&
++	    (args->pid == 1 || args->pid == 0)) {
++		if (ret != NULL) {
++			*ret = 0;
++		}
++		return 0;
++	}
++#endif
++
+ 	/* We don't need entitlements if we're setting / querying the freeze preference or frozen status for a process. */
+ 	if (args->command == MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE ||
+ 	    args->command == MEMORYSTATUS_CMD_GET_PROCESS_IS_FREEZABLE ||
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -101,6 +101,7 @@
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+@@ -132,7 +133,8 @@
+ #define SWEET_FB_LAYERS                 4
+ #define SWEET_FB_FADE_STEPS             30      /* ~0.5 s at 60 Hz */
+ #define SWEET_FB_MAX_NITS               500     /* IOMFBBrightnessLevel at panel DBV 0x7ff */
+-#define SWEET_FB_NOTIFY_TYPES           8
++#define SWEET_FB_NOTIFY_TYPES           16
++#define SWEET_FB_NOTIFY_FRAME_INFO      2
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+@@ -792,6 +794,7 @@
+ 		IOMobileFramebufferUserClient *client =
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
++		client->notify(SWEET_FB_NOTIFY_FRAME_INFO, values, 6);
+ 	}
+ 	if (fb->fIntf1 != NULL && (count % (5 * fb->fRateHz)) == 0) {
+ 		uint32_t frames = fb->fIntf1[(0x800 + 0x0ac) / 4];
+@@ -937,6 +940,7 @@
+ 		IOLockLock(fb->fLock);
+ 		memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
+ 		memcpy(fb->fShowHold, taken, sizeof(taken));
++		thread_wakeup((event_t)&fb->fSwapID);
+ 		IOLockUnlock(fb->fLock);
+ 	}
+ 	fb->armVsync(sender);
+@@ -1087,7 +1091,11 @@
+ 	IOLockUnlock(fLock);
+ 	sweet_hold_set(pend, false);
+ 	sweet_hold_set(release, false);
+-	if ((++sweet_fb_swap_count % 1000) == 0) {
++	++sweet_fb_swap_count;
++	IOLockLock(fLock);
++	thread_wakeup((event_t)&fSwapID);
++	IOLockUnlock(fLock);
++	if ((sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps; 0286: %llu held, %llu sent, %llu late, %llu forced\n", sweet_fb_swap_count,
+ 		    fHeldCount, fSentCount, fHeldLate, fHeldForced);
+ 	}
+@@ -2103,11 +2111,23 @@
+ {
+ 	OSAsyncReference64 ref;
+ 
+-	if (type >= SWEET_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort[type] == MACH_PORT_NULL) {
++	if (type >= SWEET_FB_NOTIFY_TYPES || fFunc[type] == 0) {
+ 		return;
+ 	}
++	mach_port_t port = fPort[type];
++	if (port == MACH_PORT_NULL) {
++		for (uint32_t k = 0; k < SWEET_FB_NOTIFY_TYPES; k++) {
++			if (fPort[k] != MACH_PORT_NULL) {
++				port = fPort[k];
++				break;
++			}
++		}
++		if (port == MACH_PORT_NULL) {
++			return;
++		}
++	}
+ 	bzero(ref, sizeof(ref));
+-	setAsyncReference64(ref, fPort[type], (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
++	setAsyncReference64(ref, port, (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
+ 	sendAsyncResult64WithOptions(ref, kIOReturnSuccess, (io_user_reference_t *)values, count,
+ 	    kIOUserNotifyOptionCanDrop);
+ }
+@@ -2186,18 +2206,48 @@
+ 		}
+ 		break;
+ 	case kSweetFBNotifications:
+-		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
++		if (args->scalarInputCount >= 3) {
+ 			uint32_t type = (uint32_t)args->scalarInput[2];
+-			IOLockLock(fFB->fLock);
+-			fFunc[type] = args->scalarInput[0];
+-			fRefcon[type] = args->scalarInput[1];
+-			IOLockUnlock(fFB->fLock);
+-			char name[32];
+-			proc_selfname(name, sizeof(name));
+-			IOLog("SWEET FB: %s notifications type %u %s\n", name, type,
+-			    args->scalarInput[0] ? "on" : "off");
++			if (type >= SWEET_FB_NOTIFY_TYPES && args->scalarInputCount >= 4 &&
++			    args->scalarInput[3] < SWEET_FB_NOTIFY_TYPES) {
++				type = (uint32_t)args->scalarInput[3];
++			}
++			if (type < SWEET_FB_NOTIFY_TYPES) {
++				IOLockLock(fFB->fLock);
++				fFunc[type] = args->scalarInput[0];
++				fRefcon[type] = args->scalarInput[1];
++				IOLockUnlock(fFB->fLock);
++				char name[32];
++				proc_selfname(name, sizeof(name));
++				IOLog("SWEET FB: %s notifications type %u %s\n", name, type,
++				    args->scalarInput[0] ? "on" : "off");
++			}
+ 		}
+ 		break;
++	case 25: /* kSweetFBGetDigitalOutState */
++		out[0] = 0;
++		outCount = 1;
++		break;
++	case 74: /* kSweetFBSupportedFrameInfo */
++		out[0] = 1;
++		out[1] = 0;
++		outCount = 2;
++		break;
++	case 77: /* kSweetFBGetCurrentAbsoluteTime */
++		out[0] = mach_absolute_time();
++		outCount = 1;
++		break;
++	case 88: /* iPadOS 26.1 IOMobileFramebufferOpenByName capability query */
++		out[0] = 0;
++		outCount = 1;
++		break;
++	case 91: /* kSweetFBSwapGetCurrent */
++	case 92: /* kSweetFBSwapCancelAllGetCurrent */
++		IOLockLock(fFB->fLock);
++		out[0] = fFB->fSwapID;
++		IOLockUnlock(fFB->fLock);
++		outCount = 1;
++		break;
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
+@@ -2211,22 +2261,16 @@
+ 				break;
+ 			}
+ 			/*
+-			 * sapphire 0234: backboardd asks for display off right after the Apple logo, long
+-			 * before the UI can ask for it on again, and the panel stayed black (sweetfb_stayon=1
+-			 * worked around it, but then the panel never went off). An off before the first on,
+-			 * in the first 2 minutes, is that one: ignored. Later ones (auto-lock, the power
+-			 * button) turn the panel off as asked.
+-			 */
+-			/*
+-			 * sapphire 0236: the boot log of 0235 shows the order: backboardd asks for on, draws a
+-			 * few frames, asks for off (the panel went black there, logo gone), and SpringBoard asks
+-			 * for on again once the lock screen is ready. So every off before the second on, in the
+-			 * first 3 minutes, belongs to the boot: ignored.
++			 * Ignore backboardd's early display-off right after the Apple logo only
++			 * while no UI frame has been swapped yet (< 45 s). Once SpringBoard /
++			 * backboardd has presented frames (sweet_fb_swap_count > 0), honor power
++			 * button and auto-lock display-off immediately.
+ 			 */
+ 			uint64_t since_ns;
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - fFB->fStartAbs, &since_ns);
+-			if (off && fFB->fPowerOns < 2 && since_ns < 180ull * NSEC_PER_SEC) {
+-				IOLog("SWEET FB: display off ignored (boot, %llu s, %u on)\n", since_ns / NSEC_PER_SEC, fFB->fPowerOns);
++			if (off && sweet_fb_swap_count == 0 && fFB->fPowerOns < 2 && since_ns < 45ull * NSEC_PER_SEC) {
++				IOLog("SWEET FB: display off ignored (early boot, %llu s, %u on)\n",
++				    since_ns / NSEC_PER_SEC, fFB->fPowerOns);
+ 				break;
+ 			}
+ 			if (!off && fFB->fPowerOns < 2) {
+@@ -2253,14 +2297,13 @@
+ 					fFB->fWakeTicks = 0;
+ 				} else {
+ 					/*
+-					 * 0295: "on" showed the latest frame again at once -- the frame from before
+-					 * "off" (the app or home screen that was up), then the lock screen when
+-					 * backboardd's first new frame came a moment later: a flash of old content at
+-					 * every wake. The panel keeps the black it scans since "off" until a new frame
+-					 * is presented; only if none comes in 0.3 s is the old one shown.
++					 * Wait up to ~150 ms (fRateHz / 6 ticks) for backboardd's fresh
++					 * CoverSheet wake frame; if backboardd has nothing new to commit,
++					 * immediately re-present the last surface so wake never hangs black.
+ 					 */
+ 					fFB->fDirty = false;
+-					fFB->fWakeTicks = fFB->fRateHz * 2 + 1;   /* 0326: 2 s (0.3 s ran out before Metal backboardd sent its first frame after wake: the old frame flashed, then the lock screen) */
++					uint32_t hz = fFB->fRateHz ? fFB->fRateHz : 60;
++					fFB->fWakeTicks = hz / 6 + 1;
+ 					fFB->fNextVsync = 0;
+ 					if (fFB->fVsync != NULL) {
+ 						fFB->armVsync(fFB->fVsync);
+@@ -2294,6 +2337,21 @@
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
++	case 20: /* kSweetFBSwapSignal */
++		if (selector == kSweetFBSwapWait && args->scalarInputCount >= 1) {
++			uint32_t want = (uint32_t)args->scalarInput[0];
++			IOLockLock(fFB->fLock);
++			if (fFB->fHeldRec != NULL && (int32_t)(want - fFB->fHeldSeq) >= 0) {
++				uint64_t deadline = 0;
++				clock_interval_to_deadline(8, kMillisecondScale, &deadline);
++				assert_wait_deadline((event_t)&fFB->fSwapID, THREAD_UNINT, deadline);
++				IOLockUnlock(fFB->fLock);
++				thread_block(THREAD_CONTINUE_NULL);
++			} else {
++				IOLockUnlock(fFB->fLock);
++			}
++		}
++		break;
+ 	default:
+ 		break;
+ 	}
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -2206,6 +2206,20 @@
+ 		sr_map->lowest_unnestable_start = lowest_unnestable_addr;
+ 		vm_map_unlock(sr_map);
+ 	}
++#if defined(SWEET)
++	/*
++	 * iPadOS 26.1 arm64e DSC running with ptrauth_disabled=1: dyld4 rewrites
++	 * pointers in the slid RW/DATA_CONST subcaches (.33.dylddata and up) on
++	 * every process launch. Cap sr_pmap_nesting_size to lowest_unnestable_addr
++	 * (32 MB L2 twig-aligned) so only read-only __TEXT subcaches are pmap-nested,
++	 * eliminating two 32 MB vm_map_clip_unnest splits on every xpcproxy/daemon spawn.
++	 */
++	if (lowest_unnestable_addr > 0 &&
++	    shared_region->sr_pmap_nesting_start == shared_region->sr_base_address &&
++	    lowest_unnestable_addr < shared_region->sr_pmap_nesting_size) {
++		shared_region->sr_pmap_nesting_size = lowest_unnestable_addr;
++	}
++#endif
+ 
+ 	vm_shared_region_lock();
+ 	assert(shared_region->sr_ref_count > 0);

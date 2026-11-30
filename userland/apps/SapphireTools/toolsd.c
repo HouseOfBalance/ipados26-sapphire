@@ -636,13 +636,15 @@ static void install_staged_bt_fw_and_defaults(void) {
     const char max_cmd[] = "max";
     (void)sysctlbyname("kern.sweet_cpufreq", NULL, NULL, max_cmd, sizeof(max_cmd));
 
-    (void)mkdir("/var/root", 0755);
-    (void)mkdir("/var/root/btfw", 0755);
+    (void)mkdir("/private/var/root", 0755);
+    (void)mkdir("/private/var/root/btfw", 0755);
     sync_pmic_rtc_clock();
-    copy_if_present("/var/tmp/apbtfw11.tlv", "/var/root/btfw/apbtfw11.tlv");
-    copy_if_present("/var/tmp/apnv11.bin",   "/var/root/btfw/apnv11.bin");
-    copy_if_present("/var/tmp/apbtfw10.tlv", "/var/root/btfw/apbtfw10.tlv");
-    copy_if_present("/var/tmp/apnv10.bin",   "/var/root/btfw/apnv10.bin");
+    copy_if_present("/private/var/tmp/apbtfw11.tlv", "/private/var/root/btfw/apbtfw11.tlv");
+    copy_if_present("/private/var/tmp/apnv11.bin",   "/private/var/root/btfw/apnv11.bin");
+    copy_if_present("/private/var/tmp/apbtfw10.tlv", "/private/var/root/btfw/apbtfw10.tlv");
+    copy_if_present("/private/var/tmp/apnv10.bin",   "/private/var/root/btfw/apnv10.bin");
+    copy_if_present("/redwood/share/btfw/apbtfw11.tlv", "/private/var/root/btfw/apbtfw11.tlv");
+    copy_if_present("/redwood/share/btfw/apnv11.bin",   "/private/var/root/btfw/apnv11.bin");
 }
 
 static void run_cmd_bounded(const char *bin, char *const argv[], int timeout_ms) {
@@ -710,13 +712,17 @@ static void write_disabled_plist_once(void) {
         "com.apple.CloudTelemetryService", "com.apple.modelmanagerd", "com.apple.voicebankingd",
         "com.apple.biomesyncd", "com.apple.IntelligencePlatformComputeService",
         "com.apple.FitnessIntelligence", "com.apple.momentsd", "com.apple.weatherd",
+        "com.apple.diagnosticextensionsd", "com.apple.wirelessinsightsd", "com.apple.watchpresenced",
+        "com.apple.eyereliefd", "com.apple.findmy.findmybeaconingd", "com.apple.tvremoted",
+        "com.apple.betaenrollmentd", "com.apple.fitcored", "com.apple.pipelined",
         NULL
     };
     const char *dir = "/private/var/db/com.apple.xpc.launchd";
     const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
-    const char *marker = "/private/var/db/.hakios-disabled-plist-v3";
+    const char *marker = "/private/var/db/.hakios-disabled-plist-v4";
     struct stat st;
     if (stat(marker, &st) == 0) return;
+    (void)mkdir("/private/var/db", 0755);
     (void)mkdir(dir, 0755);
     /* keep what is already there (root-tweaks seeds labels too): XML is merged, binary is left alone */
     char *old = NULL;
@@ -837,6 +843,7 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
     /* Boost Gold cluster to 2803 MHz and enable tap-to-wake immediately before any I/O */
     install_staged_bt_fw_and_defaults();
+    write_disabled_plist_once();
     seed_installcoordination_dirs();
     seed_mc_meta_everywhere();
     purge_stale_icon_caches_once();

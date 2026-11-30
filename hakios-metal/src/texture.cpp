@@ -76,6 +76,7 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kR16Sint, FMT6_16_SINT, 2, WZYX, false, false, kElemInt, "R16Sint"},
     {PixelFormat::kRG8Unorm, FMT6_8_8_UNORM, 2, WZYX, false, false, kElemFloat, "RG8Unorm"},
     {PixelFormat::kRG8UnormSrgb, FMT6_8_8_UNORM, 2, WZYX, false, true, kElemFloat, "RG8Unorm_sRGB"},
+    {PixelFormat::kLA8Unorm, FMT6_8_8_UNORM, 2, WZYX, false, false, kElemFloat, "LA8Unorm"},
     {PixelFormat::kRG16Float, FMT6_16_16_FLOAT, 4, WZYX, false, false, kElemFloat, "RG16Float"},
     {PixelFormat::kRG32Float, FMT6_32_32_FLOAT, 8, WZYX, false, false, kElemFloat, "RG32Float"},
     {PixelFormat::kR32Uint, FMT6_32_UINT, 4, WZYX, false, false, kElemUint, "R32Uint"},
@@ -971,6 +972,15 @@ a6xx::TexConst Texture::levelDescriptor(uint32_t level) const {
 
 uint32_t Texture::swizzleWord(uint32_t dword0) const {
     using namespace a6xx;
+    if (desc_.format == PixelFormat::kLA8Unorm || info_->format == PixelFormat::kLA8Unorm) {
+        // Luminance + Alpha ('LA08', 2 bytes/px: X = L, Y = A) -> sample as (L, L, L, A)
+        const uint32_t fields = A6XX_TEX_CONST_0_SWIZ_X__MASK | A6XX_TEX_CONST_0_SWIZ_Y__MASK | A6XX_TEX_CONST_0_SWIZ_Z__MASK | A6XX_TEX_CONST_0_SWIZ_W__MASK;
+        dword0 = (dword0 & ~fields) |
+                 A6XX_TEX_CONST_0_SWIZ_X(A6XX_TEX_X) |
+                 A6XX_TEX_CONST_0_SWIZ_Y(A6XX_TEX_X) |
+                 A6XX_TEX_CONST_0_SWIZ_Z(A6XX_TEX_X) |
+                 A6XX_TEX_CONST_0_SWIZ_W(A6XX_TEX_Y);
+    }
     if (swizzle_[0] == 2 && swizzle_[1] == 3 && swizzle_[2] == 4 && swizzle_[3] == 5) return dword0;
     // what each of SWIZ_X..W reads now (the format's: X, Y, Z, and W or ONE), then each channel of the view its
     // Metal component's: zero, one, or the field that component already reads
@@ -1119,7 +1129,7 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
     if (!strictFormatsEnabled() && strictFormatInfo(desc.format) == nullptr && surfaceBytes != 0 && surfaceBytes != info->bytesPerPixel) {
         // Match the IOSurface's exact pixel byte width when wrapping an unrecognized Metal pixel format so row stride never skews
         const PixelFormat sized = surfaceBytes == 1 ? PixelFormat::kR8Unorm
-                                  : surfaceBytes == 2 ? PixelFormat::kRG8Unorm
+                                  : surfaceBytes == 2 ? (s.pixelFormat == 0x4c413038u ? PixelFormat::kLA8Unorm : PixelFormat::kRG8Unorm)
                                   : surfaceBytes == 8 ? PixelFormat::kRGBA16Float
                                   : surfaceBytes == 16 ? PixelFormat::kRGBA32Float
                                                        : PixelFormat::kBGRA8Unorm;
