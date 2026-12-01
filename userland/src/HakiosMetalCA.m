@@ -2487,8 +2487,15 @@ hm_bb_dump_touch_classes(void)
 	static const char *const words[] = { "Touch", "HitTest", "Delivery", "Digitizer", "DirectTouch", "HIDEventDeliver", "DisplayLayout", NULL };
 	unsigned total = 0, lines = 0;
 	Class *all = objc_copyClassList(&total);
+	int null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
 
-	for (unsigned i = 0; i < total && lines < 900; i++) {
+	hm_print("bbdump: start (total=%u classes)\n", total);
+	if (null_fd >= 0) {
+		char hdr[128];
+		int hn = snprintf(hdr, sizeof(hdr), "bbdump: start (total=%u classes)\n", total);
+		(void)!write(null_fd, hdr, (size_t)hn);
+	}
+	for (unsigned i = 0; i < total && lines < 500; i++) {
 		const char *name = class_getName(all[i]);
 		BOOL hit = NO;
 
@@ -2497,14 +2504,22 @@ hm_bb_dump_touch_classes(void)
 			if (strstr(name, words[w]) != NULL) { hit = YES; break; }
 		}
 		if (!hit) continue;
-		hm_print("bbdump: class %s\n", name);
+		if (null_fd >= 0) {
+			char buf[256];
+			int bn = snprintf(buf, sizeof(buf), "bbdump: class %s\n", name);
+			(void)!write(null_fd, buf, (size_t)bn);
+		}
 		lines++;
-		for (int meta = 0; meta < 2 && lines < 900; meta++) {
+		for (int meta = 0; meta < 2 && lines < 500; meta++) {
 			unsigned count = 0;
 			Method *m = class_copyMethodList(meta ? object_getClass(all[i]) : all[i], &count);
 
-			for (unsigned k = 0; k < count && lines < 900; k++) {
-				hm_print("bbdump:   %c%s %s\n", meta ? '+' : '-', name, sel_getName(method_getName(m[k])));
+			for (unsigned k = 0; k < count && lines < 500; k++) {
+				if (null_fd >= 0) {
+					char buf[256];
+					int bn = snprintf(buf, sizeof(buf), "bbdump:   %c%s %s\n", meta ? '+' : '-', name, sel_getName(method_getName(m[k])));
+					(void)!write(null_fd, buf, (size_t)bn);
+				}
 				lines++;
 			}
 			free(m);
@@ -2513,16 +2528,25 @@ hm_bb_dump_touch_classes(void)
 			unsigned count = 0;
 			Ivar *iv = class_copyIvarList(all[i], &count);
 
-			for (unsigned k = 0; k < count && lines < 900; k++) {
+			for (unsigned k = 0; k < count && lines < 500; k++) {
 				const char *t = ivar_getTypeEncoding(iv[k]);
-				hm_print("bbdump:   ivar %s.%s %s\n", name, ivar_getName(iv[k]), t != NULL ? t : "?");
+				if (null_fd >= 0) {
+					char buf[256];
+					int bn = snprintf(buf, sizeof(buf), "bbdump:   ivar %s.%s %s\n", name, ivar_getName(iv[k]), t != NULL ? t : "?");
+					(void)!write(null_fd, buf, (size_t)bn);
+				}
 				lines++;
 			}
 			free(iv);
 		}
 	}
 	free(all);
-	hm_print("bbdump: done (%u lines)\n", lines);
+	if (null_fd >= 0) {
+		char buf[128];
+		int bn = snprintf(buf, sizeof(buf), "bbdump: done (%u lines)\n", lines);
+		(void)!write(null_fd, buf, (size_t)bn);
+		close(null_fd);
+	}
 }
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
