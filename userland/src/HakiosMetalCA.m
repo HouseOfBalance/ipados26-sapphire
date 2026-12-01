@@ -2503,19 +2503,77 @@ hm_bb_log(const char *fmt, ...)
 	}
 }
 
+static NSString *
+hm_bb_main_display_uuid(void)
+{
+	static NSString *cached = nil;
+	if (cached != nil && [cached length] > 0) return cached;
+
+	/* 1. Try CAWindowServer.serverIfRunning.displays[0].uniqueId */
+	Class wsCls = objc_getClass("CAWindowServer");
+	if (wsCls != Nil && [wsCls respondsToSelector:sel_registerName("serverIfRunning")]) {
+		id ws = ((id (*)(Class, SEL))objc_msgSend)(wsCls, sel_registerName("serverIfRunning"));
+		if (ws != nil && [ws respondsToSelector:sel_registerName("displays")]) {
+			NSArray *disps = ((id (*)(id, SEL))objc_msgSend)(ws, sel_registerName("displays"));
+			for (id d in disps) {
+				if ([d respondsToSelector:sel_registerName("uniqueId")]) {
+					NSString *u = ((id (*)(id, SEL))objc_msgSend)(d, sel_registerName("uniqueId"));
+					if ([u isKindOfClass:[NSString class]] && [u length] > 0) {
+						cached = [u copy];
+						hm_bb_log("bbuuid: CAWindowServer display uniqueId=%s\n", [cached UTF8String]);
+						return cached;
+					}
+				}
+			}
+		}
+	}
+	/* 2. Fallback: CADisplay.mainDisplay.uniqueId */
+	Class cadCls = objc_getClass("CADisplay");
+	if (cadCls != Nil && [cadCls respondsToSelector:sel_registerName("mainDisplay")]) {
+		id md = ((id (*)(Class, SEL))objc_msgSend)(cadCls, sel_registerName("mainDisplay"));
+		if (md != nil && [md respondsToSelector:sel_registerName("uniqueId")]) {
+			NSString *u = ((id (*)(id, SEL))objc_msgSend)(md, sel_registerName("uniqueId"));
+			if ([u isKindOfClass:[NSString class]] && [u length] > 0) {
+				cached = [u copy];
+				hm_bb_log("bbuuid: CADisplay.mainDisplay uniqueId=%s\n", [cached UTF8String]);
+				return cached;
+			}
+		}
+	}
+	return nil;
+}
+
 static long (*orig_bb_process_event)(id self, SEL sel, void **eventPtr, id sender, id dispatcher);
 static long
 hk_bb_process_event(id self, SEL sel, void **eventPtr, id sender, id dispatcher)
 {
+	if (sender != nil) {
+		id duuid = class_respondsToSelector(object_getClass(sender), sel_registerName("displayUUID")) ?
+		    ((id (*)(id, SEL))objc_msgSend)(sender, sel_registerName("displayUUID")) : nil;
+		if (duuid == nil) {
+			NSString *u = hm_bb_main_display_uuid();
+			if (u != nil) {
+				if (class_respondsToSelector(object_getClass(sender), sel_registerName("setDisplayUUID:"))) {
+					((void (*)(id, SEL, id))objc_msgSend)(sender, sel_registerName("setDisplayUUID:"), u);
+				}
+				if (class_respondsToSelector(object_getClass(sender), sel_registerName("setBuiltIn:"))) {
+					((void (*)(id, SEL, BOOL))objc_msgSend)(sender, sel_registerName("setBuiltIn:"), YES);
+				}
+				if (class_respondsToSelector(object_getClass(sender), sel_registerName("setDisplayIntegrated:"))) {
+					((void (*)(id, SEL, BOOL))objc_msgSend)(sender, sel_registerName("setDisplayIntegrated:"), YES);
+				}
+			}
+		}
+	}
 	long rc = orig_bb_process_event ? orig_bb_process_event(self, sel, eventPtr, sender, dispatcher) : 0;
 	uint32_t seq = __atomic_fetch_add(&g_bb_touch_log_cnt, 1, __ATOMIC_RELAXED);
-	if (seq < 40) {
+	if (seq < 24) {
 		const char *sname = sender ? object_getClassName(sender) : "nil";
 		id duuid = (sender && class_respondsToSelector(object_getClass(sender), sel_registerName("displayUUID"))) ?
 		    ((id (*)(id, SEL))objc_msgSend)(sender, sel_registerName("displayUUID")) : nil;
 		const char *du = duuid ? ((const char *(*)(id, SEL))objc_msgSend)(duuid, sel_registerName("UTF8String")) : "nil";
-		hm_bb_log("bbtouch #%u: %s %s rc=%ld sender=%s displayUUID=%s\n",
-		    seq + 1, object_getClassName(self), sel_getName(sel), rc, sname, du ? du : "nil");
+		hm_bb_log("bbtouch #%u: %s rc=%ld sender=%s displayUUID=%s\n",
+		    seq + 1, object_getClassName(self), rc, sname, du ? du : "nil");
 	}
 	return rc;
 }
