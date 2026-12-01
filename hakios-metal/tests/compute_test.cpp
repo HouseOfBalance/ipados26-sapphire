@@ -1193,8 +1193,8 @@ TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
         CHECK(cb->status() == CommandBuffer::kCompleted);
     }
     {
-        // On Adreno 610 (kInstrCacheSize == 31), chain160_air exceeds 31 units so it gets SP_FS_INSTRLEN + 2 LABELs,
-        // while a short kernel (fill_id_air, <= 31 units) does not unless preloadCap cuts its preload below instrlen.
+        // On Adreno 610 (kInstrCacheSize == 64), chain160_air (96 units) exceeds 64 units so it gets SP_FS_INSTRLEN + 2 LABELs,
+        // while a short kernel (fill_id_air, <= 64 units) does not unless preloadCap cuts its preload below instrlen.
         Encoded e(r, kernels::chain160_air, kGroups16, local, b);
         CHECK(e.ok);
         CHECK(e.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN) != size_t(-1));

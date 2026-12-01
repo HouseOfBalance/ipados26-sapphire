@@ -1287,3 +1287,58 @@ TEST(a_stencil_view_reads_the_s8_plane) {
     auto depthOnly = Texture::make(r.gpu, z, &why);
     CHECK(depthOnly != nullptr && Texture::view(depthOnly, PixelFormat::kX32Stencil8, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
 }
+
+// Shadow IOSurface views must never inflate the root buffer's use_count or detach onto a stale Buffer when
+// cowReplace replaces the root's backing Buffer while an in-flight CommandBuffer still holds the old Buffer.
+TEST(cow_replace_keeps_views_attached_and_detaches_inflight_buffer) {
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.format = PixelFormat::kBGRA8Unorm;
+    d.width = 16;
+    d.height = 8;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    auto parent = Texture::make(r.gpu, d, &why);
+    CHECK(parent != nullptr);
+    if (parent == nullptr) return;
+
+    auto view = Texture::view(parent, PixelFormat::kBGRA8UnormSrgb, TextureType::k2D, 0, 1, 0, 1, &why);
+    CHECK(view != nullptr);
+    if (view == nullptr) return;
+    const uint8_t swz[4] = {4, 3, 2, 5};
+    auto swiz = Texture::swizzled(view, swz, &why);
+    CHECK(swiz != nullptr);
+    if (swiz == nullptr) return;
+
+    std::vector<uint8_t> patA(16 * 8 * 4, 0x11);
+    std::vector<uint8_t> patB(16 * 8 * 4, 0x22);
+    std::vector<uint8_t> patC(16 * 8 * 4, 0x33);
+    std::vector<uint8_t> out(16 * 8 * 4, 0);
+
+    // 1. Views alone do not trigger COW allocation; cowReplace updates in place and all views see the new pixels.
+    CHECK(parent->replace(0, 0, 16, 8, patA.data(), 16 * 4, &why));
+    const Buffer* origPtr = parent->buffer().get();
+    CHECK(parent->cowReplace(r.gpu, 16, 8, patB.data(), 16 * 4, &why));
+    CHECK(parent->buffer().get() == origPtr);
+    CHECK(view->buffer().get() == origPtr);
+    CHECK(swiz->buffer().get() == origPtr);
+    CHECK(view->read(0, 0, 16, 8, out.data(), 16 * 4, &why));
+    CHECK(out == patB);
+
+    // 2. When an external holder (simulating an in-flight CommandBuffer) keeps the old Buffer, cowReplace allocates
+    //    a fresh Buffer, preserves the old Buffer intact for the in-flight GPU work, and every view follows the new Buffer.
+    std::shared_ptr<Buffer> inflight = parent->buffer();
+    CHECK(parent->cowReplace(r.gpu, 16, 8, patC.data(), 16 * 4, &why));
+    CHECK(parent->buffer().get() != inflight.get());
+    CHECK(view->buffer() == parent->buffer());
+    CHECK(swiz->buffer() == parent->buffer());
+    CHECK_EQ(view->gpuAddress(), parent->gpuAddress());
+    CHECK_EQ(swiz->gpuAddress(), parent->gpuAddress());
+    // Old in-flight buffer still holds patB.
+    CHECK_EQ(static_cast<const uint8_t*>(inflight->contents())[0], uint8_t(0x22));
+    // Both views read patC.
+    CHECK(view->read(0, 0, 16, 8, out.data(), 16 * 4, &why));
+    CHECK(out == patC);
+    CHECK(swiz->read(0, 0, 16, 8, out.data(), 16 * 4, &why));
+    CHECK(out == patC);
+}

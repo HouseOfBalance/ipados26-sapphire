@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "hakios-metal/a6xx.hpp"
@@ -306,16 +307,27 @@ public:
     uint32_t usage() const { return desc_.usage; }
     const FormatInfo& info() const { return *info_; }
     uint64_t bytesPerRow() const { return pitch_; }                  // the GPU's pitch
-    const std::shared_ptr<Buffer>& buffer() const { return buffer_; }
-    uint64_t gpuAddress() const { return buffer_ != nullptr ? buffer_->gpuAddress() + offset_ : 0; }
+    std::shared_ptr<Buffer> buffer() const {
+        if (parent_ != nullptr) return parent_->buffer();
+        std::lock_guard<std::mutex> g(bufferLock_);
+        return buffer_;
+    }
+    uint64_t gpuAddress() const {
+        const std::shared_ptr<Buffer> b = buffer();
+        return b != nullptr ? b->gpuAddress() + offset_ : 0;
+    }
     void* contents() const {                                          // the rows, write-combined (nullptr for a surface the driver maps nowhere, or a compressed texture)
-        return buffer_ != nullptr && buffer_->contents() != nullptr && !ubwc_ ? static_cast<uint8_t*>(buffer_->contents()) + offset_ : nullptr;
+        const std::shared_ptr<Buffer> b = buffer();
+        return b != nullptr && b->contents() != nullptr && !ubwc_ ? static_cast<uint8_t*>(b->contents()) + offset_ : nullptr;
     }
     // TextureDesc::compressed: its flag buffer (the compression's metadata) in the GPU's memory, that buffer's pitch and
     // layer size in bytes, and its blocks across and down as log2 (fdl_layout's)
     bool compressed() const { return ubwc_; }
     bool overBufferRows() const { return overBuffer_; }
-    uint64_t flagAddress() const { return buffer_ != nullptr ? buffer_->gpuAddress() + ubwcOffset_ : 0; }
+    uint64_t flagAddress() const {
+        const std::shared_ptr<Buffer> b = buffer();
+        return b != nullptr ? b->gpuAddress() + ubwcOffset_ : 0;
+    }
     uint32_t flagPitch() const { return ubwcPitch_; }
     uint32_t flagLayerSize() const { return ubwcLayerSize_; }
 
@@ -364,7 +376,9 @@ private:
     Texture(std::shared_ptr<Buffer> buffer, const TextureDesc& desc, const FormatInfo* info, uint64_t pitch, uint64_t offset = 0,
             uint32_t pitchAlign = ~0u, uint32_t surface = 0)
         : buffer_(std::move(buffer)), desc_(desc), info_(info), pitch_(pitch), offset_(offset), pitchAlign_(pitchAlign), surface_(surface) {}
+    mutable std::mutex bufferLock_;
     std::shared_ptr<Buffer> buffer_;
+    std::shared_ptr<Texture> parent_;   // non-null for views/swizzled views: resolves buffer() dynamically through the root so cowReplace never detaches views
     TextureDesc desc_;
     const FormatInfo* info_;
     uint64_t pitch_;

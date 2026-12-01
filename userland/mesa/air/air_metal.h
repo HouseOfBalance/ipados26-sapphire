@@ -39,7 +39,7 @@ extern "C" {
  * shader binaries across upgrades.
  */
 #define HAKIOS_SHADER_CACHE_ABI_MAGIC   0x484d3236u /* "HM26" */
-#define HAKIOS_SHADER_CACHE_ABI_VERSION "hakios-air-ir3-v26.2"
+#define HAKIOS_SHADER_CACHE_ABI_VERSION "hakios-air-ir3-v26.4"
 
 static inline uint64_t
 hakios_shader_cache_fnv1a64(uint64_t h, const void *bytes, size_t len)

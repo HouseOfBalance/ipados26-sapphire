@@ -670,7 +670,7 @@ TEST(render_encodes_the_first_triangles_registers) {
     CHECK_EQ(e.findEvent(PC_CCU_INVALIDATE_COLOR), size_t(2));
     CHECK_EQ(e.findEvent(PC_CCU_INVALIDATE_DEPTH), size_t(4));
     CHECK_EQ(e.findEvent(CACHE_INVALIDATE), size_t(6));
-    CHECK_EQ(e.reg(REG_A6XX_SP_FLOAT_CNTL), uint32_t(A6XX_SP_FLOAT_CNTL_F16_NO_INF));   // fd6's value (turnip's is 0): a bisect item
+    CHECK_EQ(e.reg(REG_A6XX_SP_FLOAT_CNTL), 0u);   // turnip's value (0): preserves fp16 +Inf (0x7C00) for brim_jump_lph
     CHECK_EQ(e.reg(REG_A6XX_GRAS_UNKNOWN_8110), 2u);
     CHECK_EQ(e.reg(REG_A6XX_VFD_ADD_OFFSET), uint32_t(A6XX_VFD_ADD_OFFSET_VERTEX));
     CHECK_EQ(e.reg(REG_A6XX_VPC_SO_DISABLE), 1u);   // turnip's static 1 (fd6 writes 0 in its sysmem prep): not switchable yet
@@ -4338,14 +4338,15 @@ TEST(a_draw_that_reads_its_target_gets_the_target_as_a_texture_and_a_barrier_bef
     RenderPass pass;
     pass.color0 = t.get();
     {
-        // In sysmem a fetch is never left to the rasterizer's ordering (FLUSH_PER_OVERLAP_AND_OVERWRITE flushes at every
-        // overlap): the barrier, NO_FLUSH. In a tile it is: FLUSH_PER_OVERLAP, and the texture caches dropped before the
-        // first fetching draw of a run alone (a CACHE_INVALIDATE before the draw; none for the one after it).
+        // In sysmem with fbReadOrdered, intra-draw overlap ordering uses FLUSH_PER_OVERLAP_AND_OVERWRITE (matching
+        // turnip tu_pipeline.cc:3373-3382) while keeping the inter-draw barrier. In a tile (GMEM) it uses
+        // FLUSH_PER_OVERLAP, dropping texture caches before the first fetching draw of a run alone.
         render::Options ord;
         ord.fbReadOrdered = true;
         Encoded o(r, fb, pass, wholeDraw(6), ord);
         CHECK(o.ok);
-        CHECK_EQ(o.reg(REG_A6XX_GRAS_SC_CNTL) & A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK, 0u);
+        CHECK_EQ((o.reg(REG_A6XX_GRAS_SC_CNTL) & A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >> A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT,
+                 uint32_t(FLUSH_PER_OVERLAP_AND_OVERWRITE));
         auto invalidates = [&](const pm4::Stream& st) {
             uint32_t n = 0;
             for (size_t i = 0; i + 1 < st.words().size();) {

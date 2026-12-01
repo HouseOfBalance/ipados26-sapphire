@@ -4972,7 +4972,7 @@ HM_REFUSES_OUT_LOUD
  * layout. The copy is made again whenever the surface's seed has moved, which IOSurface does on every unlock after a
  * write, at the moment the texture is bound for a draw -- so a draw sees the surface as it was when the draw was encoded,
  * which is what a sample of a surface another program is still writing could show anyway. */
-- (BOOL)hakiosIsShadow { return _shadow; }
+- (BOOL)hakiosIsShadow { return _parent != nil ? [_parent hakiosIsShadow] : _shadow; }
 - (BOOL)hakiosIsTurned { return _turnedSurface != NULL; }
 
 - (void)hakiosSetTurned:(hakios_metal_texture *)surface rotation:(unsigned)rotation
@@ -5024,8 +5024,7 @@ HM_REFUSES_OUT_LOUD
 		[_parent hakiosWriteBackShadow];
 		return;
 	}
-	if (!_shadow || !_shadowWritten || _iosurface == NULL || _ycbcr != 0 ||
-	    (_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) == 0) {
+	if (!_shadow || !_shadowWritten || _iosurface == NULL || _ycbcr != 0) {
 		return;
 	}
 	_shadowWritten = NO;
@@ -5387,6 +5386,11 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		}
 		return;
 	}
+	const BOOL isShadow = [self hakiosIsShadow];
+	if (isShadow) {
+		[self hakiosRefreshShadow];
+		[self hakiosPrepareShadowWrite];
+	}
 	/* BYTES_PER_ROW is the CALLER's stride for the caller's memory; the texture's rows are hakios-metal's pitch apart, and
 	 * the core copies row by row between the two (a region outside the texture, or a stride shorter than its rows, is
 	 * its refusal, with the numbers) */
@@ -5395,6 +5399,8 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		hm_print("refused: replaceRegion of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied\n",
 			 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
 			 (unsigned long)region.origin.y, (unsigned long)bytesPerRow, hakios_metal_error());
+	} else if (isShadow) {
+		[self hakiosWriteBackShadow];
 	}
 }
 
@@ -5408,6 +5414,9 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 {
 	if (![self hakiosRegion:region level:level slice:slice bytes:bytes isFor:"getBytes"]) {
 		return;
+	}
+	if ([self hakiosIsShadow]) {
+		[self hakiosRefreshShadow];
 	}
 	if (hm_layered(hakios_metal_texture_type(_texture))) {
 		if (hakios_metal_texture_read_3d(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)slice, (unsigned)region.size.width,
@@ -7401,6 +7410,13 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
 		hakios_metal_cb_refuse(cb, why);
 		return;
 	}
+	[(HakiosMetalTexture *)sourceTexture hakiosRefreshShadow];
+	HakiosMetalTexture *dstTex = (HakiosMetalTexture *)destinationTexture;
+	const BOOL dstShadow = [dstTex hakiosIsShadow];
+	if (dstShadow) {
+		[dstTex hakiosRefreshShadow];
+		[dstTex hakiosPrepareShadowWrite];
+	}
 	if (hakios_metal_cb_blit(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y, (unsigned)sourceSize.width,
 				 (unsigned)sourceSize.height, to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
 				 (unsigned)destinationOrigin.y, (unsigned)sourceSize.width, (unsigned)sourceSize.height, 0) != 0) {
@@ -7411,6 +7427,13 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
 			 (unsigned long)sourceLevel, (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
 			 (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y, (void *)destinationTexture,
 			 (unsigned long)destinationLevel, (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y);
+	} else if (dstShadow) {
+		HakiosMetalTexture *written = [dstTex retain];
+		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+			(void)done;
+			[written hakiosWriteBackShadow];
+			[written release];
+		}];
 	}
 }
 
@@ -7448,6 +7471,9 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
 	hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
 	hakios_metal_texture *t = hm_blit_texture(cb, texture, "texture");
 
+	if (t != NULL) {
+		[(HakiosMetalTexture *)texture hakiosRefreshShadow];
+	}
 	if (t != NULL && hakios_metal_cb_generate_mipmaps(cb, t) != 0) {
 		hm_print("refused: generateMipmaps of a %lux%lu texture of %lu levels: %s\n", (unsigned long)[texture width],
 			 (unsigned long)[texture height], (unsigned long)[texture mipmapLevelCount], hakios_metal_error());
@@ -7647,6 +7673,12 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 			failed = hakios_metal_cb_copy(cb, from, at, staging, (uint64_t)y * pitch, n) != 0;
 		}
 	}
+	HakiosMetalTexture *dstTex = (HakiosMetalTexture *)destinationTexture;
+	const BOOL dstShadow = [dstTex hakiosIsShadow];
+	if (dstShadow) {
+		[dstTex hakiosRefreshShadow];
+		[dstTex hakiosPrepareShadowWrite];
+	}
 	if (!failed) {
 		failed = hakios_metal_cb_blit(cb, rows, 0, 0, 0, (unsigned)sourceSize.width, (unsigned)sourceSize.height, to,
 					      (unsigned)destinationLevel, (unsigned)destinationOrigin.x, (unsigned)destinationOrigin.y,
@@ -7655,6 +7687,13 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	if (failed) {
 		hm_print("refused: a buffer-to-texture copy of %lux%lu: %s\n", (unsigned long)sourceSize.width,
 			 (unsigned long)sourceSize.height, hakios_metal_error());   /* the buffer ends in error */
+	} else if (dstShadow) {
+		HakiosMetalTexture *written = [dstTex retain];
+		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+			(void)done;
+			[written hakiosWriteBackShadow];
+			[written release];
+		}];
 	}
 	hakios_metal_texture_free(rows);
 	if (staging != NULL) {
@@ -7693,6 +7732,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 		hakios_metal_cb_refuse(cb, why);
 		return;
 	}
+	[(HakiosMetalTexture *)sourceTexture hakiosRefreshShadow];
 	rows = hm_rows_texture(self, cb, to, destinationOffset, destinationBytesPerRow, from, sourceSize, &staging, &pitch);
 	if (rows == NULL) {
 		hm_print("refused: a texture-to-buffer copy of %lux%lu to offset %lu, %lu bytes a row: %s\n", (unsigned long)sourceSize.width,

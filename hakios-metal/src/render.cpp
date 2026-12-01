@@ -1707,10 +1707,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // the draws before those (fd6_draw.cc: CoreAnimation's label shadow over icons, the first triangle of each quad read
     // another tile): the first fetching draw after one that did not still gets the barrier. SpringBoard with the
     // ordering alone showed a widget's text cut by a band and the App Library's blur in blocks.
-    // (in GMEM only: in sysmem the ordering bought nothing measurable over the barrier -- SpringBoard's heaviest passes
-    // took some 50 ms either way -- and the barrier is what SpringBoard was looked at with)
-    const bool ordered = fs.fbRead && o.fbReadOrdered && gmem != nullptr;
-    const bool barrier = fs.fbRead && o.fbReadBarrier && (!ordered || !afterFetch);
+    // Keep the inter-draw CCU flush + cache invalidate barrier in sysmem (only GMEM skips it between consecutive
+    // fetching draws), while enabling rasterizer overlap ordering in both GMEM (FLUSH_PER_OVERLAP) and sysmem
+    // (FLUSH_PER_OVERLAP_AND_OVERWRITE, matching turnip tu_pipeline.cc:3373-3382) so overlapping primitives within
+    // a single CoreAnimation framebuffer-fetch draw do not race on CCU vs TP.
+    const bool orderedGmem = fs.fbRead && o.fbReadOrdered && gmem != nullptr;
+    const bool orderedSysmem = fs.fbRead && o.fbReadOrdered && gmem == nullptr;
+    const bool barrier = fs.fbRead && o.fbReadBarrier && (!orderedGmem || !afterFetch);
     if (barrier && gmem != nullptr) {
         stream.waitForIdle();
         event(stream, CACHE_INVALIDATE);
@@ -2089,8 +2092,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // a framebuffer fetch in raster order, as Metal's programmable blending reads: the rasterizer holds back a
         // fragment over one not yet written and flushes between them (turnip's rasterization_order_attachment_access,
         // tu_pipeline.cc:3351-3380 and 3955-3983: FLUSH_PER_OVERLAP_AND_OVERWRITE in sysmem, FLUSH_PER_OVERLAP in GMEM)
-        reg(stream, REG_A6XX_GRAS_SC_CNTL,
-            ordered ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP) : grasScCntlSysmem());
+        const uint32_t singlePrimMode = orderedGmem   ? A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP)
+                                      : orderedSysmem ? A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
+                                                      : A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(NO_FLUSH);
+        reg(stream, REG_A6XX_GRAS_SC_CNTL, A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | singlePrimMode);
         // primitive restart on for an indexed draw (Metal restarts at the all-ones index; tu6_draw_common's primitive_restart,
         // :5851-5862, which is off for a draw without indices, where the index register would be stale)
         reg(stream, REG_A6XX_PC_PRIMITIVE_CNTL_0, draw.indexBuffer != nullptr ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u);

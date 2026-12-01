@@ -31,7 +31,7 @@ inline constexpr uint32_t kChipId = 0x06010001;             // Sapphire: Adreno 
 inline constexpr bool kHasLpac = false;                      // Adreno 610 has no LPAC
 inline constexpr bool kSupportsDoubleThreadsize = false;     // Adreno 610: single threadsize
 inline constexpr bool kHasTexFilterCubic = false;            // Adreno 610: no cubic texture filter (a650+/gen3+)
-inline constexpr uint32_t kInstrCacheSize = 31;              // Adreno 610 (a6xx_gen1_low: 32-unit icache, max safe preload 31)
+inline constexpr uint32_t kInstrCacheSize = 64;              // Adreno 610 (a6xx_gen1_low: freedreno_devices.py instr_cache_size = 64)
 inline constexpr uint32_t kRegSizeVec4 = 48;                 // Adreno 610 (a6xx_gen1_low: halved 48-vec4 register file vs 96 on gen1/gen4)
 inline constexpr uint32_t kFibersPerSp = 128 * 16;           // Adreno 610: 2048 fibers/SP
 inline constexpr uint32_t kNumSpCores = 1;                   // Adreno 610: 1 SP core
@@ -1655,7 +1655,7 @@ constexpr uint32_t rbCcuCntlSysmem(uint32_t colorOffset = kNumCcu * kSysmemPerCc
 // fd6_emit_static_regs, A6XX, this chip: up to CP_SET_DRAW_STATE
 inline constexpr RegWrite kStaticState[] = {
     {REG_A6XX_RB_DBG_ECO_CNTL, kMagicRbDbgEcoCntl},
-    {REG_A6XX_SP_FLOAT_CNTL, A6XX_SP_FLOAT_CNTL_F16_NO_INF},   // computerator's dispatch prelude then writes 0 here
+    {REG_A6XX_SP_FLOAT_CNTL, 0},                               // turnip (tu_cmd_buffer.cc:1372) & compute prelude write 0; F16_NO_INF breaks fp16 +Inf (0x7C00) sentinels in brim_jump_lph
     {REG_A6XX_SP_DBG_ECO_CNTL, kMagicSpDbgEcoCntl},
     {REG_A6XX_SP_PERFCTR_ENABLE, spPerfctrEnableAll()},
     {REG_A6XX_TPL1_UNKNOWN_B605, 0x44},

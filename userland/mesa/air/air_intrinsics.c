@@ -2406,6 +2406,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    struct air_ptr samp = { 0 };
    bool have_sampler = !strcmp(t.op, "sample") || !strcmp(t.op, "gather") ||
                        !strcmp(t.op, "lod");
+   bool have_read_sampler = false;
    if (have_sampler) {
       if (!tex_handle(c, in, arg, AIR_PTR_SAMPLER, &samp))
          return false;
@@ -2413,6 +2414,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    } else if (!strcmp(t.op, "read") && arg < in->num_operands &&
               in->operands[arg]->type->kind == AIR_TYPE_POINTER) {
       /* AIR 2.8 passes air.get_read_sampler() before the coordinate on read_*. */
+      have_read_sampler = true;
       arg++;
    }
 
@@ -2513,6 +2515,36 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    if (!coord)
       return false;
 
+   if (!strcmp(t.op, "read") && !t.is_buffer && arg < in->num_operands &&
+       (in->operands[arg]->type->kind == AIR_TYPE_VECTOR ||
+        (have_read_sampler && t.dim == GLSL_SAMPLER_DIM_1D && !t.is_ms && in->num_operands >= arg + 3))) {
+      /* AIR 2.8 read_texture_* passes an integer offset (<N x i32> for 2D/3D,
+       * i32 for 1D) between coord/layer and lod/sample:
+       *   (tex, read_sampler, coord[, layer], offset, lod/sample, flags).
+       * Fold any non-zero offset into the spatial coordinate components so the
+       * following operand is parsed as the actual scalar lod/sample index.
+       */
+      nir_def *offset = air_get_ssa(c, in->operands[arg++]);
+      if (!offset)
+         return false;
+      if (!all_zero(offset)) {
+         unsigned spatial = ncoord - (t.is_array ? 1 : 0);
+         if (offset->num_components != spatial)
+            return air_error(c, "intrinsic: air.%s with a %u-component offset, wanting %u",
+                             n->part[0], offset->num_components, spatial);
+         nir_def *off32 = nir_i2i32(&c->b, offset);
+         if (!t.is_array) {
+            coord = nir_iadd(&c->b, coord, off32);
+         } else {
+            nir_def *comps[4];
+            for (unsigned i = 0; i < spatial; i++)
+               comps[i] = nir_iadd(&c->b, nir_channel(&c->b, coord, i), nir_channel(&c->b, off32, i));
+            comps[spatial] = nir_channel(&c->b, coord, spatial);
+            coord = nir_vec(&c->b, comps, ncoord);
+         }
+      }
+   }
+
    if (!strcmp(t.op, "read") && tex.is_image) {
       nir_def *zero = nir_imm_int(&c->b, 0);
       nir_def *which = zero;
@@ -2520,6 +2552,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          which = air_get_ssa(c, in->operands[arg]);
          if (!which)
             return false;
+         if (which->num_components != 1)
+            return air_error(c, "intrinsic: air.%s with a %u-component %s, wanting 1",
+                             n->part[0], which->num_components, t.is_ms ? "sample" : "lod");
          which = nir_u2u32(&c->b, which);
       }
       nir_def *res = nir_image_load(&c->b, 4, dest_bits, nir_imm_int(&c->b, tex.binding),
@@ -2722,6 +2757,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          which = air_get_ssa(c, in->operands[arg++]);
          if (!which)
             return false;
+         if (which->num_components != 1)
+            return air_error(c, "intrinsic: air.%s with a %u-component %s, wanting 1",
+                             n->part[0], which->num_components, t.is_ms ? "sample" : "lod");
          which = nir_u2u32(&c->b, which);
       }
       op = t.is_ms ? nir_texop_txf_ms : nir_texop_txf;

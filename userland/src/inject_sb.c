@@ -485,6 +485,9 @@ hk_load_default_wallpaper_image(void)
 	static id cached_img = NULL;
 
 	dispatch_once(&wp_once, ^{
+		static const char *const direct_stock[] = {
+			"/System/Library/PrivateFrameworks/SpringBoardUIServices.framework/Full-Screen-Apps-Light.ca/assets/wallpaper.jpg",
+		};
 		static const char *const roots[] = {
 			"/Library/Wallpaper",
 			"/System/Library/Wallpaper",
@@ -495,8 +498,18 @@ hk_load_default_wallpaper_image(void)
 		off_t best_score = 0;
 		unsigned logged = 0;
 
-		for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
-			hk_scan_wallpaper_dir(roots[i], 0, best, &best_score, &logged);
+		for (size_t i = 0; i < sizeof(direct_stock) / sizeof(direct_stock[0]); i++) {
+			struct stat st;
+			if (stat(direct_stock[i], &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 16384) {
+				strlcpy(best, direct_stock[i], sizeof(best));
+				best_score = st.st_size;
+				break;
+			}
+		}
+		if (best[0] == '\0') {
+			for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+				hk_scan_wallpaper_dir(roots[i], 0, best, &best_score, &logged);
+			}
 		}
 		if (best[0] == '\0') {
 			say("hakios: wallpaper: no stock image files found under Wallpaper dirs (using gradient)\n");

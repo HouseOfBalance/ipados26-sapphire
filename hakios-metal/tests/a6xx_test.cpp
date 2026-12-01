@@ -109,9 +109,9 @@ TEST(a6xx_load_state6_word_0) {
     CHECK_EQ(loadState6_0(4, ST6_CONSTANTS, SS6_DIRECT, SB6_CS_SHADER, 3), 0x00f44004u);
     // one IBO descriptor: ST6_IBO (3) << 14 = 0xc000 | 0x20000 | 0x340000 | 1 << 22 = 0x400000
     CHECK_EQ(loadState6_0(0, ST6_IBO, SS6_INDIRECT, SB6_CS_SHADER, 1), 0x0076c000u);
-    // the shader preload is capped at the instruction cache (31 units on Adreno 610 a6xx_gen1_low), and that fits the 10-bit NUM_UNIT
-    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), 31u << 22);
-    CHECK_EQ(kInstrCacheSize, 31u);
+    // the shader preload is capped at the instruction cache (64 units on Adreno 610 a6xx_gen1_low), and that fits the 10-bit NUM_UNIT
+    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), 64u << 22);
+    CHECK_EQ(kInstrCacheSize, 64u);
     // the source address: the low word keeps bits 31:2, the high word is whole
     CHECK_EQ(CP_LOAD_STATE6_1_EXT_SRC_ADDR(0x1000), 0x1000u);
     CHECK_EQ(CP_LOAD_STATE6_1_EXT_SRC_ADDR(0x1003), 0x1000u);
@@ -362,7 +362,7 @@ TEST(a6xx_batch_start_words) {
     CHECK_EQ(kStaticState[0].reg, 0x8e04u);
     CHECK_EQ(kStaticState[0].value, 0x04100000u);
     CHECK_EQ(kStaticState[1].reg, REG_A6XX_SP_FLOAT_CNTL);
-    CHECK_EQ(kStaticState[1].value, 0x8u);
+    CHECK_EQ(kStaticState[1].value, 0u);
     CHECK_EQ(kStaticState[5].reg, REG_A6XX_TPL1_DBG_ECO_CNTL);
     CHECK_EQ(kStaticState[5].value, 0u);
     CHECK_EQ(kStaticState[19].reg, REG_A6XX_SP_MODE_CONTROL);
@@ -743,7 +743,7 @@ TEST(a6xx_first_draw_program_words) {
     CHECK_EQ(hlsqFsCntl0(THREAD128, true), 0x3u);
     CHECK_EQ(hlsqFsCntl0(THREAD64, false), 0u);
     // the stage loads: NUM_UNIT is capped at the instruction cache, as compute's is
-    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), 31u << 22);
+    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), 64u << 22);
     // the private memory words are the compute ones' twins (same scales)
     CHECK_EQ(A6XX_SP_VS_PVT_MEM_PARAM_MEMSIZEPERITEM(512), 1u);
     CHECK_EQ(A6XX_SP_FS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(0x1000), 1u);

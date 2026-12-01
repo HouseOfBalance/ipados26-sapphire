@@ -1338,7 +1338,7 @@ struct CacheReader {
     }
 };
 constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
-constexpr const char kShaderCacheAbiVersion[] = "hakios-air-ir3-v26.3";
+constexpr const char kShaderCacheAbiVersion[] = "hakios-air-ir3-v26.4";
 // What the compiler is, for the cache's key: the Makefile's hash of this file, the driver's headers and the Mesa
 // archives linked in (HAKIOS_METAL_CACHE_BUILD), so that a stage compiled before stays good across a rebuild of the
 // library that changed nothing of the compiler -- with __DATE__ and __TIME__ every rebuild of the plug-in (any file
