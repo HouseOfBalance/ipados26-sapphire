@@ -259,6 +259,10 @@ public:
     };
     static std::shared_ptr<Texture> wrapSurface(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, std::string* why,
                                                 const SurfacePlane* chroma = nullptr);
+    // Single plane of a multi-plane IOSurface (e.g. '420f'/'420v' plane 0 as R8Unorm, plane 1 as RG8Unorm) at PLANE_OFFSET
+    // with PLANE_ROW_BYTES stride inside SURFACE_ID's kernel buffer (64-byte aligned start & pitch).
+    static std::shared_ptr<Texture> wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId, uint64_t planeOffset, uint64_t planeRowBytes,
+                                                     const TextureDesc& desc, std::string* why);
     // -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]: a texture whose rows are BUFFER's bytes from OFFSET,
     // BYTES_PER_ROW apart -- the same memory, so a write through either is seen through the other. One level of a
     // colour format, 1D or 2D; the rows the TP takes (a pitch and a start that are multiples of 64 bytes, as for a
@@ -323,6 +327,9 @@ public:
     }
     // ...of mip level LEVEL, the region inside that level's size
     bool replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* bytes, uint64_t bytesPerRow, std::string* why);
+    // Copy-on-write full-level 0 replace: if buffer_ is currently held by an in-flight CommandBuffer (use_count() > 1),
+    // detach onto a fresh Buffer of the same size first so GPU draws already submitted never race with the CPU update.
+    bool cowReplace(Gpu& gpu, uint32_t w, uint32_t h, const void* bytes, uint64_t bytesPerRow, std::string* why);
     // -getBytes:bytesPerRow:fromRegion:mipmapLevel:, the other way (the write-combined rows are read once each)
     bool read(uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* bytes, uint64_t bytesPerRow, std::string* why) const {
         return read(0, x, y, w, h, bytes, bytesPerRow, why);

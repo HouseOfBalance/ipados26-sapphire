@@ -194,6 +194,19 @@ done:
 	return out;
 }
 
+__attribute__((visibility("default"))) CGImageRef
+sapphire_heif_decode_file(const char *path)
+{
+	if (path == NULL || path[0] == '\0') {
+		return NULL;
+	}
+	@autoreleasepool {
+		NSString *s = [NSString stringWithUTF8String:path];
+		NSData *d = s != nil ? [NSData dataWithContentsOfFile:s options:NSDataReadingMappedIfSafe error:nil] : nil;
+		return d != nil ? heif_decode(d, 0) : NULL;
+	}
+}
+
 static CGImageSourceRef
 my_with_url(CFURLRef url, CFDictionaryRef options)
 {

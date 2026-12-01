@@ -101,6 +101,28 @@ private:
     std::thread thread_;   // last: started once the members above exist
 };
 thread_local bool Deferrer::worker_ = false;
+
+std::mutex gDeferrersLock;
+std::vector<std::weak_ptr<Deferrer>> gDeferrers;
+
+void drainEveryDeferrer() {
+    if (Deferrer::inWorker()) return;
+    std::vector<std::shared_ptr<Deferrer>> active;
+    {
+        std::lock_guard<std::mutex> g(gDeferrersLock);
+        for (auto it = gDeferrers.begin(); it != gDeferrers.end();) {
+            if (std::shared_ptr<Deferrer> sp = it->lock()) {
+                active.push_back(std::move(sp));
+                ++it;
+            } else {
+                it = gDeferrers.erase(it);
+            }
+        }
+    }
+    for (const auto& df : active) {
+        df->drainAll();
+    }
+}
 }  // namespace
 
 struct hakios_metal_device {
@@ -600,6 +622,25 @@ hakios_metal_texture* hakios_metal_texture_new_iosurface2(hakios_metal_device* d
     return textureOverSurface(d, surfaceId, plane, pixelFormat, width, height, usage, &chroma);
 }
 
+hakios_metal_texture* hakios_metal_texture_new_iosurface_plane(hakios_metal_device* d, unsigned surfaceId, uint64_t planeOffset,
+                                                               uint64_t planeRowBytes, unsigned pixelFormat, unsigned width,
+                                                               unsigned height, unsigned usage) {
+    TextureDesc desc;
+    desc.format = PixelFormat(pixelFormat);
+    desc.width = width;
+    desc.height = height;
+    desc.usage = usage;
+    std::string why;
+    std::shared_ptr<Texture> t = Texture::wrapSurfacePlane(*d->gpu, surfaceId, planeOffset, planeRowBytes, desc, &why);
+    if (t == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new hakios_metal_texture;
+    r->texture = std::move(t);
+    return r;
+}
+
 hakios_metal_texture* hakios_metal_texture_new_buffer(hakios_metal_buffer* b, unsigned type, unsigned pixelFormat, unsigned width, unsigned height, unsigned usage,
                                                       uint64_t offset, uint64_t bytesPerRow) {
     TextureDesc desc;
@@ -699,6 +740,16 @@ int hakios_metal_texture_replace(hakios_metal_texture* t, unsigned x, unsigned y
     return hakios_metal_texture_replace_level(t, 0, x, y, w, h, bytes, bytesPerRow);
 }
 
+int hakios_metal_texture_replace_cow(hakios_metal_device* d, hakios_metal_texture* t, unsigned w, unsigned h, const void* bytes, uint64_t bytesPerRow) {
+    drainEveryDeferrer();
+    std::string why;
+    if (!t->texture->cowReplace(*d->gpu, w, h, bytes, bytesPerRow, &why)) {
+        failed(why);
+        return -1;
+    }
+    return 0;
+}
+
 int hakios_metal_texture_replace_level(hakios_metal_texture* t, unsigned level, unsigned x, unsigned y, unsigned w, unsigned h, const void* bytes,
                                        uint64_t bytesPerRow) {
     std::string why;
@@ -791,7 +842,11 @@ hakios_metal_queue* hakios_metal_queue_new(hakios_metal_device* d) {
 void hakios_metal_queue_free(hakios_metal_queue* q) { delete q; }
 
 void hakios_metal_queue_set_deferred(hakios_metal_queue* q, int on) {
-    if (on && q->deferrer == nullptr) q->deferrer = std::make_shared<Deferrer>();
+    if (on && q->deferrer == nullptr) {
+        q->deferrer = std::make_shared<Deferrer>();
+        std::lock_guard<std::mutex> g(gDeferrersLock);
+        gDeferrers.push_back(q->deferrer);
+    }
     if (!on) q->deferrer.reset();
 }
 

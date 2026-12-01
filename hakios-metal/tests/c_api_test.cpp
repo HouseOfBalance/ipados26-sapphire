@@ -928,3 +928,22 @@ TEST(c_api_deferred_wait_until_scheduled_and_handler) {
     hakios_metal_queue_free(q);
     hakios_metal_close(d);
 }
+
+TEST(c_api_texture_replace_cow_drains_deferred_and_preserves_inflight) {
+    hakios_metal_device* d = hakios_metal_open_fake();
+    hakios_metal_queue* q = hakios_metal_queue_new(d);
+    hakios_metal_queue_set_deferred(q, 1);
+    hakios_metal_texture* t = hakios_metal_texture_new(d, 70 /* RGBA8Unorm */, 16, 16, 1 /* ShaderRead */);
+    CHECK(t != nullptr);
+    const uint64_t ridBefore = hakios_metal_texture_resource_id(t);
+    std::vector<uint8_t> first(16 * 16 * 4, 0x33);
+    std::vector<uint8_t> second(16 * 16 * 4, 0xaa);
+    CHECK_EQ(hakios_metal_texture_replace_cow(d, t, 16, 16, first.data(), 16 * 4), 0);
+    CHECK_EQ(static_cast<const uint8_t*>(hakios_metal_texture_contents(t))[0], 0x33);
+    CHECK_EQ(hakios_metal_texture_replace_cow(d, t, 16, 16, second.data(), 16 * 4), 0);
+    CHECK_EQ(hakios_metal_texture_resource_id(t), ridBefore);
+    CHECK_EQ(static_cast<const uint8_t*>(hakios_metal_texture_contents(t))[0], 0xaa);
+    hakios_metal_texture_free(t);
+    hakios_metal_queue_free(q);
+    hakios_metal_close(d);
+}

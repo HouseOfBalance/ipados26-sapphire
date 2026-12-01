@@ -57,6 +57,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 
@@ -401,6 +402,144 @@ hk_return_nil(__unused id self, __unused SEL selector)
  * renders a solid dark background instead of the wallpaper poster.
  */
 
+typedef CGImageRef (*sapphire_heif_decode_fn)(const char *path);
+
+static void
+hk_scan_wallpaper_dir(const char *dir, int depth, char best_path[1024], off_t *best_score, unsigned *logged)
+{
+	DIR *d;
+	struct dirent *ent;
+
+	if (depth > 5 || dir == NULL || (d = opendir(dir)) == NULL) {
+		return;
+	}
+	while ((ent = readdir(d)) != NULL) {
+		char full[1024];
+		struct stat st;
+
+		if (ent->d_name[0] == '.') {
+			continue;
+		}
+		if (snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name) >= (int)sizeof(full)) {
+			continue;
+		}
+		if (stat(full, &st) != 0) {
+			continue;
+		}
+		if (S_ISDIR(st.st_mode)) {
+			hk_scan_wallpaper_dir(full, depth + 1, best_path, best_score, logged);
+			continue;
+		}
+		if (!S_ISREG(st.st_mode) || st.st_size < 16384) {
+			continue;
+		}
+		size_t nl = strlen(ent->d_name);
+		bool is_img = (nl > 5 && (strcasecmp(ent->d_name + nl - 5, ".heic") == 0 ||
+		                          strcasecmp(ent->d_name + nl - 5, ".heif") == 0 ||
+		                          strcasecmp(ent->d_name + nl - 5, ".jpeg") == 0)) ||
+		              (nl > 4 && (strcasecmp(ent->d_name + nl - 4, ".png") == 0 ||
+		                          strcasecmp(ent->d_name + nl - 4, ".jpg") == 0));
+		if (!is_img) {
+			continue;
+		}
+		if ((*logged)++ < 16) {
+			say("hakios: wallpaper file[%u]: %s (%lld bytes)\n", *logged, full, (long long)st.st_size);
+		}
+		off_t score = st.st_size;
+		if (strstr(full, "Thumbnail") != NULL || strstr(full, "thumbnail") != NULL || strstr(full, "Preview") != NULL) {
+			score /= 16;
+		}
+		if (strstr(full, "iPad") != NULL || strstr(full, "Default") != NULL) {
+			score *= 2;
+		}
+		if (strstr(full, "Dark") == NULL) {
+			score += 65536;
+		}
+		if (score > *best_score) {
+			*best_score = score;
+			strlcpy(best_path, full, 1024);
+		}
+	}
+	closedir(d);
+}
+
+static id
+hk_load_default_wallpaper_image(void)
+{
+	static dispatch_once_t wp_once;
+	static id cached_img = NULL;
+
+	dispatch_once(&wp_once, ^{
+		static const char *const roots[] = {
+			"/Library/Wallpaper",
+			"/System/Library/Wallpaper",
+			"/System/Cryptexes/OS/System/Library/Wallpaper",
+			"/System/Library/PrivateFrameworks/WallpaperKit.framework",
+		};
+		char best[1024] = "";
+		off_t best_score = 0;
+		unsigned logged = 0;
+
+		for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+			hk_scan_wallpaper_dir(roots[i], 0, best, &best_score, &logged);
+		}
+		if (best[0] == '\0') {
+			say("hakios: wallpaper: no stock image files found under Wallpaper dirs (using gradient)\n");
+			return;
+		}
+		say("hakios: wallpaper: selected %s (score=%lld)\n", best, (long long)best_score);
+		Class uiimage = objc_getClass("UIImage");
+		Class nsstr = objc_getClass("NSString");
+		size_t bl = strlen(best);
+		bool is_heic = (bl > 5 && (strcasecmp(best + bl - 5, ".heic") == 0 || strcasecmp(best + bl - 5, ".heif") == 0));
+
+		if (is_heic && uiimage != NULL) {
+			void *heif_lib = dlopen("/redwood/lib/SapphireHEIF.dylib", RTLD_NOW);
+			if (heif_lib == NULL) {
+				heif_lib = dlopen("/var/jb/usr/lib/TweakInject/SapphireHEIF.dylib", RTLD_NOW);
+			}
+			sapphire_heif_decode_fn dec = heif_lib != NULL ?
+			    (sapphire_heif_decode_fn)dlsym(heif_lib, "sapphire_heif_decode_file") : NULL;
+			if (dec != NULL) {
+				CGImageRef cg = dec(best);
+				if (cg != NULL) {
+					id img = ((id (*)(Class, SEL, CGImageRef))objc_msgSend)(uiimage,
+					    sel_registerName("imageWithCGImage:"), cg);
+					if (img != NULL) {
+						cached_img = ((id (*)(id, SEL))objc_msgSend)(img, sel_registerName("retain"));
+					}
+					CGImageRelease(cg);
+				}
+			} else {
+				say("hakios: wallpaper: SapphireHEIF decode symbol unavailable (%p)\n", heif_lib);
+			}
+		}
+		if (cached_img == NULL && uiimage != NULL && nsstr != NULL) {
+			id path_obj = ((id (*)(Class, SEL, const char *))objc_msgSend)(nsstr,
+			    sel_registerName("stringWithUTF8String:"), best);
+			id img = path_obj != NULL ? ((id (*)(Class, SEL, id))objc_msgSend)(uiimage,
+			    sel_registerName("imageWithContentsOfFile:"), path_obj) : NULL;
+			if (img != NULL) {
+				cached_img = ((id (*)(id, SEL))objc_msgSend)(img, sel_registerName("retain"));
+			}
+		}
+		say("hakios: wallpaper: decoded UIImage=%p from %s\n", (void *)cached_img, best);
+	});
+	return cached_img;
+}
+
+static CGColorRef
+hk_make_srgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a)
+{
+	CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+	CGFloat comps[4] = { r, g, b, a };
+	CGColorRef c = cs != NULL ? CGColorCreate(cs, comps) : NULL;
+	if (cs != NULL) {
+		CGColorSpaceRelease(cs);
+	}
+	return c;
+}
+
 static void
 hk_poster_remote_view_did_load(id self, __unused SEL selector)
 {
@@ -412,13 +551,70 @@ hk_poster_remote_view_did_load(id self, __unused SEL selector)
 		((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel_registerName("viewDidLoad"));
 	}
 	id view = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("view"));
-	Class uicolor = objc_getClass("UIColor");
-	if (view != NULL && uicolor != NULL) {
-		id black = ((id (*)(Class, SEL))objc_msgSend)(uicolor, sel_registerName("blackColor"));
-		if (black != NULL) {
-			((void (*)(id, SEL, id))objc_msgSend)(view, sel_registerName("setBackgroundColor:"), black);
+	if (view == NULL) {
+		return;
+	}
+	((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setOpaque:"), YES);
+	struct { double x, y, w, h; } bounds = ((struct { double x, y, w, h; } (*)(id, SEL))objc_msgSend)(view, sel_registerName("bounds"));
+	if (bounds.w < 10.0 || bounds.h < 10.0) {
+		Class scr_cls = objc_getClass("UIScreen");
+		id scr = scr_cls != NULL ? ((id (*)(Class, SEL))objc_msgSend)(scr_cls, sel_registerName("mainScreen")) : NULL;
+		if (scr != NULL) {
+			bounds = ((struct { double x, y, w, h; } (*)(id, SEL))objc_msgSend)(scr, sel_registerName("bounds"));
 		}
-		((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setOpaque:"), YES);
+		if (bounds.w < 10.0 || bounds.h < 10.0) {
+			bounds.x = 0.0;
+			bounds.y = 0.0;
+			bounds.w = 540.0;
+			bounds.h = 1200.0;
+		}
+	}
+
+	id wp_img = hk_load_default_wallpaper_image();
+	Class iv_cls = objc_getClass("UIImageView");
+	if (wp_img != NULL && iv_cls != NULL) {
+		id iv = ((id (*)(Class, SEL))objc_msgSend)(iv_cls, sel_registerName("alloc"));
+		iv = ((id (*)(id, SEL, typeof(bounds)))objc_msgSend)(iv, sel_registerName("initWithFrame:"), bounds);
+		if (iv != NULL) {
+			((void (*)(id, SEL, id))objc_msgSend)(iv, sel_registerName("setImage:"), wp_img);
+			/* UIViewContentModeScaleAspectFill = 2, FlexibleWidth|FlexibleHeight = 18 */
+			((void (*)(id, SEL, long))objc_msgSend)(iv, sel_registerName("setContentMode:"), 2L);
+			((void (*)(id, SEL, unsigned long))objc_msgSend)(iv, sel_registerName("setAutoresizingMask:"), 18UL);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(iv, sel_registerName("setClipsToBounds:"), YES);
+			((void (*)(id, SEL, id))objc_msgSend)(view, sel_registerName("addSubview:"), iv);
+			((void (*)(id, SEL))objc_msgSend)(iv, sel_registerName("release"));
+			return;
+		}
+	}
+
+	/* Fallback iPadOS 26 multi-stop ocean/sky gradient when PosterBoard procedural assets have no raster image */
+	Class grad_cls = objc_getClass("CAGradientLayer");
+	Class arr_cls = objc_getClass("NSMutableArray");
+	id layer = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("layer"));
+	if (grad_cls != NULL && arr_cls != NULL && layer != NULL) {
+		id grad = ((id (*)(Class, SEL))objc_msgSend)(grad_cls, sel_registerName("layer"));
+		id cols = ((id (*)(Class, SEL))objc_msgSend)(arr_cls, sel_registerName("array"));
+		CGColorRef c0 = hk_make_srgb(0.08, 0.16, 0.38, 1.0);
+		CGColorRef c1 = hk_make_srgb(0.11, 0.36, 0.64, 1.0);
+		CGColorRef c2 = hk_make_srgb(0.16, 0.56, 0.78, 1.0);
+		CGColorRef c3 = hk_make_srgb(0.22, 0.30, 0.58, 1.0);
+		if (grad != NULL && cols != NULL && c0 && c1 && c2 && c3) {
+			((void (*)(id, SEL, id))objc_msgSend)(cols, sel_registerName("addObject:"), (id)c0);
+			((void (*)(id, SEL, id))objc_msgSend)(cols, sel_registerName("addObject:"), (id)c1);
+			((void (*)(id, SEL, id))objc_msgSend)(cols, sel_registerName("addObject:"), (id)c2);
+			((void (*)(id, SEL, id))objc_msgSend)(cols, sel_registerName("addObject:"), (id)c3);
+			((void (*)(id, SEL, typeof(bounds)))objc_msgSend)(grad, sel_registerName("setFrame:"), bounds);
+			((void (*)(id, SEL, id))objc_msgSend)(grad, sel_registerName("setColors:"), cols);
+			((void (*)(id, SEL, struct { double x, y; }))objc_msgSend)(grad, sel_registerName("setStartPoint:"),
+			    (struct { double x, y; }){ 0.15, 0.0 });
+			((void (*)(id, SEL, struct { double x, y; }))objc_msgSend)(grad, sel_registerName("setEndPoint:"),
+			    (struct { double x, y; }){ 0.85, 1.0 });
+			((void (*)(id, SEL, id, unsigned))objc_msgSend)(layer, sel_registerName("insertSublayer:atIndex:"), grad, 0u);
+		}
+		if (c0) CGColorRelease(c0);
+		if (c1) CGColorRelease(c1);
+		if (c2) CGColorRelease(c2);
+		if (c3) CGColorRelease(c3);
 	}
 }
 
@@ -1365,6 +1561,9 @@ hk_gr_set_state(id self, SEL selector, long state)
 	}
 }
 
+static void layer_line(id layer, const char *role, int depth);
+static void hk_windows_summary(const char *tag);
+
 static void
 hk_app_send_event(id self, SEL selector, id event)
 {
@@ -1425,6 +1624,40 @@ hk_app_send_event(id self, SEL selector, id event)
 	}
 	if (original_app_send_event != NULL) {
 		original_app_send_event(self, selector, event);
+	}
+	{
+		static _Atomic uint32_t g_cc_inspected;
+		if (event != NULL && atomic_load_explicit(&g_cc_inspected, memory_order_relaxed) < 2) {
+			long etype = RESPONDS(event, "type") ? SEND(long, event, "type") : -1;
+			if (etype == 0 && RESPONDS(event, "allTouches")) {
+				id all = SEND(id, event, "allTouches");
+				id t0 = (all != NULL && RESPONDS(all, "anyObject")) ? SEND(id, all, "anyObject") : NULL;
+				long ph = (t0 != NULL && RESPONDS(t0, "phase")) ? SEND(long, t0, "phase") : -1;
+				CGPoint p0 = (t0 != NULL && RESPONDS(t0, "locationInView:")) ?
+				    ((CGPoint (*)(id, SEL, id))objc_msgSend)(t0, sel_registerName("locationInView:"), nil) :
+				    (CGPoint){ 0.0, 999.0 };
+				if (ph == 0 && p0.y >= 0.0 && p0.y <= 40.0 && p0.x >= 300.0) {
+					if (atomic_fetch_add_explicit(&g_cc_inspected, 1, memory_order_relaxed) < 2) {
+						dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+						    dispatch_get_main_queue(), ^{
+							hk_windows_summary("cc-swipe");
+							Class wcls = objc_getClass("UIWindow");
+							SEL allw = sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+							id wins = wcls && class_getClassMethod(wcls, allw) ?
+							    ((id (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(wcls, allw, 1, 1) : NULL;
+							for (long wi = 0; wins != NULL && wi < SEND(long, wins, "count"); wi++) {
+								id w = SEND1(id, wins, "objectAtIndex:", long, wi);
+								const char *wn = object_getClassName(w);
+								if (wn != NULL && (strstr(wn, "ControlCenter") != NULL || strstr(wn, "CoverSheet") != NULL)) {
+									say("hakios: cc-dump window %s:\n", wn);
+									layer_line(SEND(id, w, "layer"), "", 1);
+								}
+							}
+						});
+					}
+				}
+			}
+		}
 	}
 }
 

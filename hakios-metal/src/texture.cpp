@@ -805,6 +805,16 @@ bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32
     return true;
 }
 
+bool Texture::cowReplace(Gpu& gpu, uint32_t w, uint32_t h, const void* bytes, uint64_t bytesPerRow, std::string* why) {
+    if (!ubwc_ && staging_ == nullptr && surface_ == 0 && !overBuffer_ && buffer_ != nullptr && buffer_.use_count() > 1) {
+        std::shared_ptr<Buffer> fresh = newBuffer(gpu, buffer_->length(), nullptr);
+        if (fresh != nullptr) {
+            buffer_ = std::move(fresh);
+        }
+    }
+    return replace(0, 0, 0, w, h, bytes, bytesPerRow, why);
+}
+
 bool Texture::read(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* bytes, uint64_t bytesPerRow, std::string* why) const {
     if (bytes == nullptr && w != 0 && h != 0) return refuse(why, "getBytes given a null destination pointer");
     if (staging_ != nullptr) return staging_->read(level, x, y, w, h, bytes, bytesPerRow, why);   // (the GPU never writes it: read-only usage)
@@ -1199,6 +1209,36 @@ std::shared_ptr<Texture> Texture::wrapTwoPlanes(std::shared_ptr<Buffer> buffer, 
     std::shared_ptr<Texture> t = adopt(new Texture(std::move(buffer), desc, info, s.rowBytes, s.offset, 0));
     t->chroma_ = *chroma;
     return t;
+}
+
+std::shared_ptr<Texture> Texture::wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId, uint64_t planeOffset, uint64_t planeRowBytes,
+                                                   const TextureDesc& desc, std::string* why) {
+    const FormatInfo* info = formatInfo(desc.format);
+    if (info == nullptr || desc.type != TextureType::k2D || info->depth || info->twoPlane || info->blockW > 1) {
+        refuse(why, "a plane texture over IOSurface " + n(surfaceId) + " of pixel format " + n(uint32_t(desc.format)) +
+                        ": a 2D uncompressed single-plane colour format is required");
+        return nullptr;
+    }
+    if ((desc.usage & ~(kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget)) != 0 || desc.mipLevels != 1 || desc.samples != 1) {
+        refuse(why, "plane texture usage " + n(desc.usage) + " over IOSurface " + n(surfaceId) + " is not served");
+        return nullptr;
+    }
+    SurfaceInfo s;
+    std::shared_ptr<Buffer> buffer = surfaceBuffer(gpu, surfaceId, &s, why);
+    if (buffer == nullptr) {
+        return nullptr;
+    }
+    if (desc.width == 0 || desc.height == 0 || planeRowBytes % 64 != 0 || planeOffset % 64 != 0 ||
+        planeRowBytes < uint64_t(desc.width) * info->bytesPerPixel ||
+        planeOffset > s.size || uint64_t(planeRowBytes) * desc.height > s.size - planeOffset) {
+        refuse(why, "IOSurface " + n(surfaceId) + " plane at offset " + n(planeOffset) + " rowBytes " + n(planeRowBytes) +
+                        " for " + n(desc.width) + "x" + n(desc.height) + " (" + info->name +
+                        "): requires 64-byte aligned offset and pitch fitting inside " + n(s.size) + " bytes");
+        return nullptr;
+    }
+    uint32_t pitchAlign = 0;
+    while (pitchAlign < log2u(info->bytesPerPixel) && planeRowBytes % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
+    return adopt(new Texture(std::move(buffer), desc, info, planeRowBytes, planeOffset, pitchAlign, surfaceId));
 }
 
 std::shared_ptr<Texture> Texture::overBuffer(std::shared_ptr<Buffer> buffer, uint64_t offset, uint64_t bytesPerRow, const TextureDesc& desc, std::string* why) {

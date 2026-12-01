@@ -156,6 +156,10 @@ hakios_metal_texture *hakios_metal_texture_new_iosurface(hakios_metal_device *de
  * CHROMA_ROW_BYTES its rows; both planes are sampled as one texture. */
 hakios_metal_texture *hakios_metal_texture_new_iosurface2(hakios_metal_device *device, unsigned surface_id, unsigned plane,
     unsigned pixel_format, unsigned width, unsigned height, unsigned usage, uint64_t chroma_offset, unsigned chroma_row_bytes);
+/* Single plane of a multi-plane IOSurface (e.g. '420f'/'420v' plane 0 as R8Unorm, plane 1 as RG8Unorm) at PLANE_OFFSET
+ * with PLANE_ROW_BYTES stride inside SURFACE_ID's kernel buffer (requires 64-byte aligned offset and stride). */
+hakios_metal_texture *hakios_metal_texture_new_iosurface_plane(hakios_metal_device *device, unsigned surface_id,
+    uint64_t plane_offset, uint64_t plane_row_bytes, unsigned pixel_format, unsigned width, unsigned height, unsigned usage);
 /* -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]: a texture over BUFFER's bytes from OFFSET, BYTES_PER_ROW apart
  * (the same memory). NULL with the reason: a pitch or start that is not a multiple of 64 bytes, rows past the buffer, a
  * format, type or level count a buffer does not take. */
@@ -224,6 +228,10 @@ int hakios_metal_texture_read_3d(hakios_metal_texture *texture, unsigned level, 
  * BYTES_PER_ROW apart, into the texture at (X, Y); the pitch conversion happens here. -1 with the reason: a region outside
  * the texture, a stride shorter than W pixels. */
 int hakios_metal_texture_replace(hakios_metal_texture *texture, unsigned x, unsigned y, unsigned w, unsigned h,
+    const void *bytes, uint64_t bytes_per_row);
+/* Drain deferred recorders and replace level 0 (0, 0, W, H), detaching onto a fresh GPU buffer first if TEXTURE's current
+ * buffer is still held by an in-flight command buffer (eliminating deferred/GPU races on shadow IOSurface refreshes). */
+int hakios_metal_texture_replace_cow(hakios_metal_device *device, hakios_metal_texture *texture, unsigned w, unsigned h,
     const void *bytes, uint64_t bytes_per_row);
 /* -getBytes:bytesPerRow:fromRegion:mipmapLevel:, the other way */
 int hakios_metal_texture_read(hakios_metal_texture *texture, unsigned x, unsigned y, unsigned w, unsigned h,
