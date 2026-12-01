@@ -7,12 +7,16 @@
 # - metal_gmem: keep explicitly off (0) on Adreno 610 (only 128 KiB on-chip GMEM with 1 CCU / 1 SP),
 #   where direct sysmem rendering avoids VSC tile binning + GMEM load/resolve overhead and hits
 #   40-50+ fps smoothly without 2 s submission stalls.
+# - metal_noubwc: force linear layout on Adreno 610 (chip 0x06010001) instead of UBWC TILE6_3
+#   compression for >=256x256 RGBA8/BGRA8 textures (kernel init leaves SP_NC_MODE_CNTL_2=0 and
+#   never enables UBWC NC_MODE registers, so UBWC textures can stripe/corrupt on Dock & app opens).
 # - metal_fps: emit compact 2 s frame and pass GPU timing summaries (metal_fps=1) to backboardd
 #   stderr (tee'd to sweetlog via sweet_null_tee) without per-draw CP_WAIT_FOR_IDLE pipeline drains
 #   (which metal_fps=draws inserts twice per draw call in sysmem passes and heavily degrades FPS).
 #
-# Note: keep this file >= 1150 bytes so early VFS staging (sweet_stage_inbox) overwrites any longer
+# Note: keep this file >= 1250 bytes so early VFS staging (sweet_stage_inbox) overwrites any longer
 # pre-existing metal.args on unmounted/raw HFS+ without leaving trailing tokens behind.
 metal_defer=1
 metal_gmem=0
+metal_noubwc=1
 metal_fps=1

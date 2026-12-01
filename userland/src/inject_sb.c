@@ -410,7 +410,7 @@ hk_scan_wallpaper_dir(const char *dir, int depth, char best_path[1024], off_t *b
 	DIR *d;
 	struct dirent *ent;
 
-	if (depth > 5 || dir == NULL || (d = opendir(dir)) == NULL) {
+	if (depth > 7 || dir == NULL || (d = opendir(dir)) == NULL) {
 		return;
 	}
 	while ((ent = readdir(d)) != NULL) {
@@ -418,6 +418,9 @@ hk_scan_wallpaper_dir(const char *dir, int depth, char best_path[1024], off_t *b
 		struct stat st;
 
 		if (ent->d_name[0] == '.') {
+			continue;
+		}
+		if (strstr(ent->d_name, ".lproj") != NULL) {
 			continue;
 		}
 		if (snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name) >= (int)sizeof(full)) {
@@ -442,6 +445,10 @@ hk_scan_wallpaper_dir(const char *dir, int depth, char best_path[1024], off_t *b
 		if (!is_img) {
 			continue;
 		}
+		if (strstr(ent->d_name, "Mask") != NULL || strstr(ent->d_name, "Patch") != NULL ||
+		    strstr(ent->d_name, "Edge") != NULL || strstr(ent->d_name, "Floating") != NULL) {
+			continue;
+		}
 		if ((*logged)++ < 16) {
 			say("hakios: wallpaper file[%u]: %s (%lld bytes)\n", *logged, full, (long long)st.st_size);
 		}
@@ -449,7 +456,9 @@ hk_scan_wallpaper_dir(const char *dir, int depth, char best_path[1024], off_t *b
 		if (strstr(full, "Thumbnail") != NULL || strstr(full, "thumbnail") != NULL || strstr(full, "Preview") != NULL) {
 			score /= 16;
 		}
-		if (strstr(full, "iPad") != NULL || strstr(full, "Default") != NULL) {
+		if (strstr(full, "Lake And Mountains") != NULL || strstr(full, "Background Light") != NULL) {
+			score *= 4;
+		} else if (strstr(full, "iPad") != NULL || strstr(full, "Default") != NULL) {
 			score *= 2;
 		}
 		if (strstr(full, "Dark") == NULL) {
@@ -1497,6 +1506,7 @@ static _Atomic uint64_t g_gr_until_ns;          /* gesture states are logged unt
 static _Atomic uint32_t g_gr_logged;
 static void (*original_gr_set_state)(id self, SEL selector, long state);
 static uint64_t hakios_mono_ns(void);
+static void hk_verify_control_center(void);
 
 /*
  * Boot #21: where do touches stop? Boot #20 had real taps after the main queue was alive (kernel "touch 0 down/up", y~300)
@@ -1648,6 +1658,9 @@ hk_app_send_event(id self, SEL selector, id event)
 								if (wn != NULL && (strstr(wn, "ControlCenter") != NULL || strstr(wn, "CoverSheet") != NULL)) {
 									say("hakios: cc-dump window %s:\n", wn);
 									layer_line(SEND(id, w, "layer"), "", 1);
+									if (strstr(wn, "ControlCenter") != NULL) {
+										hk_verify_control_center();
+									}
 								}
 							}
 						});
@@ -3393,14 +3406,48 @@ hk_verify_control_center(void)
 {
 	long icons = hk_count_cc_icons(kCCIconStatePath);
 	say("hakios: cc-fix: post-boot ControlsIconState.plist icon_count=%ld\n", icons);
+	/* Log CCSModuleRepository + CCUIModuleInstanceManager state so we see why ControlsIconModelLoader left iconLists empty */
+	{
+		Class repo_cls = objc_getClass("CCSModuleRepository");
+		id repo = (repo_cls != NULL && class_getClassMethod(repo_cls, sel_registerName("repositoryWithDefaults"))) ?
+		    SEND(id, repo_cls, "repositoryWithDefaults") :
+		    ((repo_cls != NULL && class_getClassMethod(repo_cls, sel_registerName("sharedInstance"))) ?
+		        SEND(id, repo_cls, "sharedInstance") : NULL);
+		if (repo != NULL) {
+			unsigned long loadable = RESPONDS(repo, "loadableModuleIdentifiers") ?
+			    SEND(unsigned long, SEND(id, repo, "loadableModuleIdentifiers"), "count") : 9999;
+			say("hakios: cc-fix: CCSModuleRepository=%p loadable=%lu\n", (void *)repo, loadable);
+		} else {
+			say("hakios: cc-fix: CCSModuleRepository cls=%p inst=nil\n", (void *)repo_cls);
+		}
+		Class mim_cls = objc_getClass("CCUIModuleInstanceManager");
+		id mim = (mim_cls != NULL && class_getClassMethod(mim_cls, sel_registerName("sharedInstance"))) ?
+		    SEND(id, mim_cls, "sharedInstance") : NULL;
+		if (mim != NULL) {
+			unsigned long mcnt = RESPONDS(mim, "moduleInstances") ?
+			    SEND(unsigned long, SEND(id, mim, "moduleInstances"), "count") : 9999;
+			say("hakios: cc-fix: CCUIModuleInstanceManager=%p instances=%lu\n", (void *)mim, mcnt);
+		} else {
+			say("hakios: cc-fix: CCUIModuleInstanceManager cls=%p inst=nil\n", (void *)mim_cls);
+		}
+	}
 	if (icons > 0) {
 		return;
 	}
 	Class sbcc_cls = objc_getClass("SBControlCenterController");
-	if (sbcc_cls == NULL || !class_getClassMethod(sbcc_cls, sel_registerName("sharedInstanceIfExists"))) {
+	if (sbcc_cls == NULL) {
+		say("hakios: cc-fix: SBControlCenterController class not loaded\n");
 		return;
 	}
-	id sbcc = SEND(id, sbcc_cls, "sharedInstanceIfExists");
+	id sbcc = NULL;
+	if (class_getClassMethod(sbcc_cls, sel_registerName("sharedInstanceIfExists"))) {
+		sbcc = SEND(id, sbcc_cls, "sharedInstanceIfExists");
+	} else if (class_getClassMethod(sbcc_cls, sel_registerName("sharedInstance"))) {
+		sbcc = SEND(id, sbcc_cls, "sharedInstance");
+	} else {
+		say("hakios: cc-fix: SBControlCenterController has neither sharedInstanceIfExists nor sharedInstance\n");
+		return;
+	}
 	if (sbcc == NULL) {
 		say("hakios: cc-fix: SBControlCenterController not yet instantiated\n");
 		return;
@@ -3412,7 +3459,7 @@ hk_verify_control_center(void)
 		mvc = SEND(id, sbcc, "_controlCenterViewController");
 	}
 	if (mvc == NULL) {
-		say("hakios: cc-fix: SBControlCenterController has nil viewController\n");
+		say("hakios: cc-fix: SBControlCenterController=%p has nil viewController\n", (void *)sbcc);
 		return;
 	}
 	if (RESPONDS(mvc, "resetToDefaultLayout")) {

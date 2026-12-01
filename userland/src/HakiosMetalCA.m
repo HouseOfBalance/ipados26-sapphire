@@ -8032,6 +8032,17 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 		const unsigned rcount = hakios_metal_kernel_resource_count(kern);
 		HakiosMetalDevice *hdev = (HakiosMetalDevice *)[self device];
 
+		for (unsigned i = 0; i < highestBuf; i++) {
+			if (buffers[i] == NULL) {
+				hakios_metal_buffer *zbuf = [hdev hakiosZeroBufferOfLength:4096];
+				if (zbuf != NULL) {
+					buffers[i] = zbuf;
+					offsets[i] = 0;
+					HM_ONCE("a compute dispatch of %s left buffer hole %u unbound; a shared zeroed fallback buffer is bound\n",
+						hakios_metal_kernel_name(kern), i);
+				}
+			}
+		}
 		for (unsigned r = 0; r < rcount; r++) {
 			unsigned rkind = 0, ridx = 0, rsize = 0;
 
@@ -8241,16 +8252,18 @@ hm_spec_off(void)
 - (void)hakiosKeepFragment:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count
 {
 	_specBinding = -1;
-	/* Always specialize >=64 KiB uber-shaders synchronously (unless metal_spec_sync=0 is explicitly set): the base
-	 * _program for >=64 KiB AIR is compiled with an all-zero placeholderUbo, so drawing it asynchronously produces
-	 * black/broken frames. Compiled stages persist in /private/var/db/hakios-metal-cache and hit disk in ~2-3 ms. */
+	/* Only specialize true >=64 KiB uber-shaders (e.g. QuartzCore's A2Xghfc / fixed_frag_lph_cpf with <=64 B
+	 * CA::OGL::Metal::FragmentShaderConfig in buffer 0). Smaller shaders that happen to exceed 2048 IR3 words
+	 * (such as glass_background_sdf_no_bleed_lph with a 272 B dynamic per-frame SDF uniform buffer) must NOT be
+	 * specialized: their buffer contents vary every animation frame and would stall CARenderServer for ~1 s/frame.
+	 * Compiled stages persist in /private/var/db/hakios-metal-cache and hit disk in ~2-3 ms. */
 	_specSync = [air length] >= 65536 && hm_metal_arg_bool("metal_spec_sync", YES);
-	if (hm_spec_off() || ([air length] < 65536 && hakios_metal_program_stage_words(_program, 1) < 2048)) return;
+	if (hm_spec_off() || [air length] < 65536) return;
 	for (unsigned i = 0; i < hakios_metal_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
 		if (hakios_metal_program_resource(_program, 1, i, &kind, &index, &size) == 0 && kind == HAKIOS_METAL_RESOURCE_CONSTANT_BUFFER &&
-		    size != 0 && size <= 1024 && (_specBinding < 0 || (unsigned)index < (unsigned)_specBinding)) {
+		    size != 0 && size <= 64 && (_specBinding < 0 || (unsigned)index < (unsigned)_specBinding)) {
 			_specBinding = (int)index;
 			_specLength = size;
 		}
