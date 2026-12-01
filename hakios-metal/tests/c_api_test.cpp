@@ -876,3 +876,55 @@ TEST(c_api_the_device_counts_what_it_has_allocated) {
     CHECK_EQ(hakios_metal_device_allocated_bytes(d), before);
     hakios_metal_close(d);
 }
+
+namespace {
+struct SchedOrder {
+    std::atomic<int> step{0};
+    int schedOrder = 0;
+    int compOrder = 0;
+    std::atomic<int> schedStatus{-1};
+    std::atomic<int> sawFill{0};
+    hakios_metal_buffer* buf = nullptr;
+};
+void onSched(hakios_metal_cb* cb, void* ctx) {
+    auto* s = static_cast<SchedOrder*>(ctx);
+    s->schedStatus.store(int(hakios_metal_cb_status(cb)));
+    s->schedOrder = s->step.fetch_add(1) + 1;
+}
+void onComp(hakios_metal_cb* cb, void* ctx) {
+    auto* s = static_cast<SchedOrder*>(ctx);
+    hakios_metal_cb_wait_scheduled(cb);
+    s->sawFill.store(static_cast<const uint8_t*>(hakios_metal_buffer_contents(s->buf))[0]);
+    s->compOrder = s->step.fetch_add(1) + 1;
+}
+}  // namespace
+
+// Deferred recording: wait_scheduled and the scheduled callback must hold until every queued command and commit() have
+// actually run on the worker thread, and scheduled must always precede completed.
+TEST(c_api_deferred_wait_until_scheduled_and_handler) {
+    hakios_metal_device* d = hakios_metal_open_fake();
+    hakios_metal_queue* q = hakios_metal_queue_new(d);
+    hakios_metal_queue_set_deferred(q, 1);
+    hakios_metal_buffer* a = hakios_metal_buffer_new(d, 4096);
+    hakios_metal_buffer* b = hakios_metal_buffer_new(d, 4096);
+    CHECK(a != nullptr && b != nullptr);
+    SchedOrder ord;
+    ord.buf = b;
+    hakios_metal_cb* cb = hakios_metal_cb_new(q);
+    for (int i = 0; i < 64; i++) {
+        CHECK_EQ(hakios_metal_cb_fill(cb, a, 0, 4096, uint8_t(0x7a)), 0);
+    }
+    CHECK_EQ(hakios_metal_cb_copy(cb, a, 0, b, 0, 4096), 0);
+    hakios_metal_cb_commit2(cb, onSched, onComp, &ord);
+    hakios_metal_cb_wait_scheduled(cb);
+    CHECK(ord.schedStatus.load() >= int(HAKIOS_METAL_SCHEDULED));
+    hakios_metal_cb_wait(cb);
+    CHECK_EQ(ord.schedOrder, 1);
+    CHECK_EQ(ord.compOrder, 2);
+    CHECK_EQ(ord.sawFill.load(), 0x7a);
+    hakios_metal_cb_free(cb);
+    hakios_metal_buffer_free(a);
+    hakios_metal_buffer_free(b);
+    hakios_metal_queue_free(q);
+    hakios_metal_close(d);
+}

@@ -133,6 +133,9 @@ struct hakios_metal_cb {
     uint64_t indirectOffset = 0;
     std::shared_ptr<Deferrer> deferrer;   // the queue's, when it records deferred
     std::atomic<int> pending{0};          // jobs posted for this buffer and not yet done
+    std::mutex schedMutex;
+    std::condition_variable schedCv;
+    bool scheduledDone = false;
 };
 struct hakios_metal_texture {
     std::shared_ptr<Texture> texture;   // its Buffer is kept by every command buffer that dispatched over it
@@ -1621,12 +1624,36 @@ void hakios_metal_cb_fail(hakios_metal_cb* cb, const char* why) {
     cb->cb->refuse(why != nullptr ? why : "refused");
 }
 
-void hakios_metal_cb_commit(hakios_metal_cb* cb, void (*callback)(hakios_metal_cb*, void*), void* context) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, callback, context] { hakios_metal_cb_commit(cb, callback, context); });
-    if (callback != nullptr) {
-        cb->cb->addCompletedHandler([cb, callback, context](CommandBuffer&) { callback(cb, context); });
+void hakios_metal_cb_commit2(hakios_metal_cb* cb, void (*scheduled)(hakios_metal_cb*, void*), void (*completed)(hakios_metal_cb*, void*),
+                             void* context) {
+    if (deferring(cb)) {
+        return cb->deferrer->post(&cb->pending, [cb, scheduled, completed, context] {
+            hakios_metal_cb_commit2(cb, scheduled, completed, context);
+        });
+    }
+    if (completed != nullptr) {
+        cb->cb->addCompletedHandler([cb, completed, context](CommandBuffer&) { completed(cb, context); });
     }
     cb->cb->commit();
+    if (scheduled != nullptr) {
+        scheduled(cb, context);
+    }
+    {
+        std::lock_guard<std::mutex> g(cb->schedMutex);
+        cb->scheduledDone = true;
+    }
+    cb->schedCv.notify_all();
+}
+
+void hakios_metal_cb_commit(hakios_metal_cb* cb, void (*callback)(hakios_metal_cb*, void*), void* context) {
+    hakios_metal_cb_commit2(cb, nullptr, callback, context);
+}
+
+void hakios_metal_cb_wait_scheduled(hakios_metal_cb* cb) {
+    if (Deferrer::inWorker()) return;
+    syncOne(cb);
+    std::unique_lock<std::mutex> g(cb->schedMutex);
+    cb->schedCv.wait(g, [cb] { return cb->scheduledDone; });
 }
 
 void hakios_metal_cb_wait(hakios_metal_cb* cb) {

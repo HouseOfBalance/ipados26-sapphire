@@ -540,6 +540,11 @@ void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb *cb, unsigned length
 void hakios_metal_cb_fail(hakios_metal_cb *cb, const char *why);
 /* CALLBACK(CB, CONTEXT) runs once, after completion or error, on the queue's thread; may be NULL */
 void hakios_metal_cb_commit(hakios_metal_cb *cb, void (*callback)(hakios_metal_cb *cb, void *context), void *context);
+/* Same as hakios_metal_cb_commit, plus SCHEDULED(CB, CONTEXT) once all deferred recording is drained and CB is
+ * submitted to the GPU (still guaranteed to precede COMPLETED); either callback may be NULL. */
+void hakios_metal_cb_commit2(hakios_metal_cb *cb, void (*scheduled)(hakios_metal_cb *cb, void *context),
+			     void (*completed)(hakios_metal_cb *cb, void *context), void *context);
+void hakios_metal_cb_wait_scheduled(hakios_metal_cb *cb);
 void hakios_metal_cb_wait(hakios_metal_cb *cb);
 enum hakios_metal_status hakios_metal_cb_status(hakios_metal_cb *cb);
 /* why it ended in HAKIOS_METAL_ERROR, or "" */

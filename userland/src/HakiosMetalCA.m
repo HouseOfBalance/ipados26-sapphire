@@ -1483,6 +1483,7 @@ HM_REFUSES_OUT_LOUD
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
 	NSError *_error;
 	BOOL _committed;
+	BOOL _scheduledDelivered;                /* scheduled handlers have fired (or started firing on deferral) */
 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
 	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
@@ -2476,12 +2477,14 @@ hm_make_target_device_arch(uint32_t sub, uint32_t ver)
 }
 
 /*
- * Boot #23 (diagnostic, backboardd only): hook BKHIDDirectTouchEventProcessor (and any BK*DirectTouch* /
- * BK*TouchDelivery* processor) handleEvent:from: / processEvent:sender:dispatcher: methods + log BKTouchContact
- * creation/destinations so we see whether backboardd's touch processor receives SweetHIDTouch digitizer events,
- * what coordinates/displayUUID/hitTest destinations it resolves, and where taps are dropped.
+ * (hakios) iPadOS 26.1 IOKit DSC _IOHIDEventQueueDequeueCopy calls
+ * IOHIDEventCreateWithBytesInternal (w3=0, expects 160B Current digitizer structs
+ * and per-child 28B queue headers), whereas our XNU kernel emits 104B Legacy
+ * structs packed after one 28B header. Changing the first insn of
+ * IOHIDEventCreateWithBytesInternal from `mov w3, #0` (0x52800003) to
+ * `mov w3, #1` (0x52800023) switches backboardd's kernel queue dequeue path to
+ * Apple's built-in Legacy->Current converter.
  */
-static uint32_t g_bb_touch_log_cnt;
 static int g_bb_null_fd = -1;
 
 static void
@@ -2505,229 +2508,43 @@ hm_bb_log(const char *fmt, ...)
 }
 
 static void
-hm_bb_dump_class(const char *clsName, int maxLines)
-{
-	Class cls = objc_getClass(clsName);
-	if (cls == Nil) {
-		hm_bb_log("bbcls: %s -> Nil\n", clsName);
-		return;
-	}
-	int lines = 0;
-	hm_bb_log("bbcls: === %s ===\n", clsName);
-	for (int meta = 0; meta < 2 && lines < maxLines; meta++) {
-		unsigned count = 0;
-		Method *m = class_copyMethodList(meta ? object_getClass(cls) : cls, &count);
-		for (unsigned k = 0; k < count && lines < maxLines; k++) {
-			Method mm = m[k];
-			const char *enc = method_getTypeEncoding(mm);
-			hm_bb_log("bbcls:   %c%s %s (%s)\n", meta ? '+' : '-', clsName,
-			    sel_getName(method_getName(mm)), enc ? enc : "?");
-			lines++;
-		}
-		free(m);
-	}
-	unsigned ic = 0;
-	Ivar *iv = class_copyIvarList(cls, &ic);
-	for (unsigned k = 0; k < ic && lines < maxLines; k++) {
-		const char *t = ivar_getTypeEncoding(iv[k]);
-		hm_bb_log("bbcls:   ivar %s.%s %s\n", clsName, ivar_getName(iv[k]), t ? t : "?");
-		lines++;
-	}
-	free(iv);
-}
-
-static NSString *
-hm_bb_main_display_uuid(void)
-{
-	static int probed = 0;
-	static NSString *cached = nil;
-	if (cached != nil && [cached length] > 0) return cached;
-	if (probed) return nil;
-	probed = 1;
-
-	Class wsCls = objc_getClass("CAWindowServer");
-	id ws = (wsCls != Nil && [wsCls respondsToSelector:sel_registerName("serverIfRunning")]) ?
-	    ((id (*)(Class, SEL))objc_msgSend)(wsCls, sel_registerName("serverIfRunning")) : nil;
-	NSArray *disps = (ws != nil && [ws respondsToSelector:sel_registerName("displays")]) ?
-	    ((id (*)(id, SEL))objc_msgSend)(ws, sel_registerName("displays")) : nil;
-	hm_bb_log("bbuuid: CAWindowServer=%p disps=%lu\n", (void *)ws, (unsigned long)[disps count]);
-	for (id d in disps) {
-		id uid = [d respondsToSelector:sel_registerName("uniqueId")] ? ((id (*)(id, SEL))objc_msgSend)(d, sel_registerName("uniqueId")) : nil;
-		id nm = [d respondsToSelector:sel_registerName("name")] ? ((id (*)(id, SEL))objc_msgSend)(d, sel_registerName("name")) : nil;
-		unsigned did = [d respondsToSelector:sel_registerName("displayId")] ? ((unsigned (*)(id, SEL))objc_msgSend)(d, sel_registerName("displayId")) : 0;
-		hm_bb_log("bbuuid:   wsDisp=%s uid=%s name=%s id=%u\n",
-		    [[d description] UTF8String], uid ? [[uid description] UTF8String] : "nil",
-		    nm ? [[nm description] UTF8String] : "nil", did);
-		if ([uid isKindOfClass:[NSString class]] && [(NSString *)uid length] > 0 && cached == nil) {
-			cached = [uid copy];
-		}
-	}
-
-	Class cadCls = objc_getClass("CADisplay");
-	id md = (cadCls != Nil && [cadCls respondsToSelector:sel_registerName("mainDisplay")]) ?
-	    ((id (*)(Class, SEL))objc_msgSend)(cadCls, sel_registerName("mainDisplay")) : nil;
-	if (md != nil) {
-		id uid = [md respondsToSelector:sel_registerName("uniqueId")] ? ((id (*)(id, SEL))objc_msgSend)(md, sel_registerName("uniqueId")) : nil;
-		hm_bb_log("bbuuid: CADisplay.mainDisplay=%s uid=%s\n",
-		    [[md description] UTF8String], uid ? [[uid description] UTF8String] : "nil");
-		if ([uid isKindOfClass:[NSString class]] && [(NSString *)uid length] > 0 && cached == nil) {
-			cached = [uid copy];
-		}
-	} else {
-		hm_bb_log("bbuuid: CADisplay.mainDisplay=nil (cls=%p)\n", (void *)cadCls);
-	}
-	return cached;
-}
-
-static long (*orig_bb_process_event)(id self, SEL sel, void **eventPtr, id sender, id dispatcher);
-static long
-hk_bb_process_event(id self, SEL sel, void **eventPtr, id sender, id dispatcher)
-{
-	NSString *u = hm_bb_main_display_uuid();
-	(void)u;
-	long rc = orig_bb_process_event ? orig_bb_process_event(self, sel, eventPtr, sender, dispatcher) : 0;
-	uint32_t seq = __atomic_fetch_add(&g_bb_touch_log_cnt, 1, __ATOMIC_RELAXED);
-	if (seq < 12) {
-		hm_bb_log("bbtouch #%u: self=%s rc=%ld sender=%s disp=%s ev=%p\n",
-		    seq + 1, object_getClassName(self), rc,
-		    sender ? [[sender description] UTF8String] : "nil",
-		    dispatcher ? object_getClassName(dispatcher) : "nil",
-		    eventPtr ? *eventPtr : NULL);
-		if (seq == 0 && eventPtr != NULL && *eventPtr != NULL) {
-			CFStringRef desc = CFCopyDescription((CFTypeRef)*eventPtr);
-			if (desc != NULL) {
-				const char *cs = CFStringGetCStringPtr(desc, kCFStringEncodingUTF8);
-				char tmp[480];
-				if (cs == NULL && CFStringGetCString(desc, tmp, sizeof(tmp), kCFStringEncodingUTF8)) cs = tmp;
-				if (cs != NULL) {
-					/* print line by line inside 480-byte chunks */
-					for (size_t off = 0, len = strlen(cs); off < len && off < 1800; off += 400) {
-						hm_bb_log("bbev: %.400s\n", cs + off);
-					}
-				}
-				CFRelease(desc);
-			}
-			if (sender != nil && class_respondsToSelector(object_getClass(sender), sel_registerName("senderDescriptor"))) {
-				id sd = ((id (*)(id, SEL))objc_msgSend)(sender, sel_registerName("senderDescriptor"));
-				hm_bb_log("bbsend: senderDescriptor=%s\n", sd ? [[sd description] UTF8String] : "nil");
-			}
-		}
-	}
-	return rc;
-}
-
-static id (*orig_bk_contact_init)(id self, SEL sel);
-static uint32_t g_bb_contact_cnt;
-static id
-hk_bk_contact_init(id self, SEL sel)
-{
-	id obj = orig_bk_contact_init ? orig_bk_contact_init(self, sel) : self;
-	uint32_t seq = __atomic_fetch_add(&g_bb_contact_cnt, 1, __ATOMIC_RELAXED);
-	if (seq < 20) {
-		hm_bb_log("bbcontact #%u: BKTouchContact init -> %p\n", seq + 1, (void *)obj);
-	}
-	return obj;
-}
-
-static char bb_patch_status[192];
-
-/*
- * (hakios) iPadOS 26.1 IOKit DSC _IOHIDEventQueueDequeueCopy calls
- * IOHIDEventCreateWithBytesInternal (w3=0, expects 160B Current digitizer structs
- * and per-child 28B queue headers), whereas our XNU kernel emits 104B Legacy
- * structs packed after one 28B header. Changing the first insn of
- * IOHIDEventCreateWithBytesInternal from `mov w3, #0` (0x52800003) to
- * `mov w3, #1` (0x52800023) switches backboardd's kernel queue dequeue path to
- * Apple's built-in Legacy->Current converter.
- */
-static void
 hm_bb_patch_iokit_legacy_abi(void)
 {
 	static dispatch_once_t patch_once;
 	dispatch_once(&patch_once, ^{
 		void *sym = dlsym(RTLD_DEFAULT, "IOHIDEventCreateWithBytesInternal");
 		if (sym == NULL) {
-			snprintf(bb_patch_status, sizeof(bb_patch_status),
-			    "bbpatch: dlsym(IOHIDEventCreateWithBytesInternal) == NULL");
-			hm_bb_log("%s\n", bb_patch_status);
+			hm_bb_log("bbpatch: dlsym(IOHIDEventCreateWithBytesInternal) == NULL\n");
 			return;
 		}
 		volatile uint32_t *fn = (volatile uint32_t *)sym;
 		uint32_t w0 = fn[0];
 		uint32_t w1 = fn[1];
 		if (w0 == 0x52800023u) {
-			snprintf(bb_patch_status, sizeof(bb_patch_status),
-			    "bbpatch: IOHIDEventCreateWithBytesInternal %p already patched (%08x %08x)",
+			hm_bb_log("bbpatch: IOHIDEventCreateWithBytesInternal %p already patched (%08x %08x)\n",
 			    sym, w0, w1);
-			hm_bb_log("%s\n", bb_patch_status);
 			return;
 		}
 		if (w0 != 0x52800003u || (w1 & 0xfc000000u) != 0x14000000u) {
-			snprintf(bb_patch_status, sizeof(bb_patch_status),
-			    "bbpatch: unexpected insns at %p: %08x %08x (skip)",
+			hm_bb_log("bbpatch: unexpected insns at %p: %08x %08x (skip)\n",
 			    sym, w0, w1);
-			hm_bb_log("%s\n", bb_patch_status);
 			return;
 		}
 		vm_address_t page = (vm_address_t)sym & ~(vm_address_t)(vm_page_size - 1);
 		kern_return_t kr_rw = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
 		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
 		if (kr_rw != KERN_SUCCESS) {
-			snprintf(bb_patch_status, sizeof(bb_patch_status),
-			    "bbpatch: vm_protect(RW|COPY) failed kr=%d page=%#lx fn=%p",
+			hm_bb_log("bbpatch: vm_protect(RW|COPY) failed kr=%d page=%#lx fn=%p\n",
 			    kr_rw, (unsigned long)page, sym);
-			hm_bb_log("%s\n", bb_patch_status);
 			return;
 		}
 		fn[0] = 0x52800023u;
 		kern_return_t kr_rx = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
 		    VM_PROT_READ | VM_PROT_EXECUTE);
 		sys_icache_invalidate((void *)sym, 4);
-		uint32_t after = fn[0];
-		snprintf(bb_patch_status, sizeof(bb_patch_status),
-		    "bbpatch: IOHIDEventCreateWithBytesInternal %p: %08x -> %08x (w1=%08x kr_rx=%d)",
-		    sym, w0, after, w1, kr_rx);
-		hm_bb_log("%s\n", bb_patch_status);
+		hm_bb_log("bbpatch: IOHIDEventCreateWithBytesInternal %p: %08x -> %08x (w1=%08x kr_rx=%d)\n",
+		    sym, w0, fn[0], w1, kr_rx);
 	});
-}
-
-static void
-hm_bb_install_touch_hooks(void)
-{
-	unsigned total = 0;
-	Class *all = objc_copyClassList(&total);
-	SEL proc_sel = sel_registerName("processEvent:sender:dispatcher:");
-	unsigned hooked = 0;
-
-	for (unsigned i = 0; i < total; i++) {
-		const char *name = class_getName(all[i]);
-		if (name == NULL || name[0] != 'B' || name[1] != 'K') continue;
-		if (strstr(name, "Touch") == NULL && strstr(name, "Digitizer") == NULL) continue;
-		Method m = class_getInstanceMethod(all[i], proc_sel);
-		if (m != NULL && strstr(name, "DirectTouch") != NULL && orig_bb_process_event == NULL) {
-			orig_bb_process_event = (long (*)(id, SEL, void **, id, id))method_setImplementation(m, (IMP)hk_bb_process_event);
-			hm_bb_log("bbhook: hooked -[%s processEvent:sender:dispatcher:]\n", name);
-			hooked++;
-		} else if (m != NULL) {
-			hm_bb_log("bbhook: found processor -[%s processEvent:sender:dispatcher:]\n", name);
-		}
-	}
-	free(all);
-
-	Class ccls = objc_getClass("BKTouchContact");
-	Method cm = ccls ? class_getInstanceMethod(ccls, sel_registerName("init")) : NULL;
-	if (cm != NULL && orig_bk_contact_init == NULL) {
-		orig_bk_contact_init = (id (*)(id, SEL))method_setImplementation(cm, (IMP)hk_bk_contact_init);
-		hm_bb_log("bbhook: hooked -[BKTouchContact init]\n");
-		hooked++;
-	}
-	hm_bb_dump_class("BKHIDDirectTouchEventProcessor", 80);
-	hm_bb_dump_class("BKIOHIDService", 80);
-	hm_bb_dump_class("BKSMutableHIDEventSenderDescriptor", 40);
-	if (bb_patch_status[0] != '\0') {
-		hm_bb_log("%s\n", bb_patch_status);
-	}
-	hm_bb_log("bbhook: done (hooked=%u)\n", hooked);
 }
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
@@ -2763,12 +2580,6 @@ hm_bb_install_touch_hooks(void)
 				if (access("/var/tmp/no-brightness-bridge", F_OK) != 0 &&
 				    access("/redwood/lib/SapphireBrightness.dylib", R_OK) == 0) {
 					(void)dlopen("/redwood/lib/SapphireBrightness.dylib", RTLD_NOW);
-				}
-				if (access("/var/tmp/no-bbdump", F_OK) != 0) {
-					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC),
-					    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-						hm_bb_install_touch_hooks();
-					});
 				}
 			});
 		}
@@ -7023,10 +6834,24 @@ hm_timeline(double created, double committed, double completed, double gpu)
 }
 
 static void
+hm_scheduled(hakios_metal_cb *cb, void *context)
+{
+	HakiosMetalCommandBuffer *self = (HakiosMetalCommandBuffer *)context;
+	(void)cb;
+
+	@autoreleasepool {
+		[self hakiosDeliverScheduled];
+	}
+	[self release];
+}
+
+static void
 hm_completed(hakios_metal_cb *cb, void *context)
 {
 	HakiosMetalCommandBuffer *self = (HakiosMetalCommandBuffer *)context;
 
+	/* Guarantee Scheduled -> Completed ordering even when completion fires asynchronously */
+	hakios_metal_cb_wait_scheduled(cb);
 	hm_timeline([self hakiosCreatedAt], [self GPUStartTime], hm_now(), (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9);
 	{
 		/* (hakios) boot-arg touch_lat=1: "tl: M made US committed US done US gpu US" of every command buffer, in
@@ -7070,7 +6895,8 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	for (HakiosMetalTexture *t in _turned) {
 		[t hakiosTurnInto:_cb];
 	}
-	[self retain];
+	[self retain]; /* hm_scheduled */
+	[self retain]; /* hm_completed */
 	for (NSArray *w in _waits) {
 		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
 	}
@@ -7086,9 +6912,8 @@ hm_completed(hakios_metal_cb *cb, void *context)
 				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
 			}
 			[waits release];
-			hakios_metal_cb_commit(_cb, hm_completed, self);
+			hakios_metal_cb_commit2(_cb, hm_scheduled, hm_completed, self);
 			dispatch_semaphore_signal(_sent);
-			[self hakiosDeliverScheduled];
 			[self release];
 		}];
 		return;
@@ -7096,10 +6921,9 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	{
 		const double began = hm_now();
 
-		hakios_metal_cb_commit(_cb, hm_completed, self);
+		hakios_metal_cb_commit2(_cb, hm_scheduled, hm_completed, self);
 		hm_fps_commit(hm_now() - began);
 	}
-	[self hakiosDeliverScheduled];
 }
 
 /* abstract in _MTLCommandBuffer (its body is doesNotRecognizeSelector:), so inheriting it aborts. The deadline is
@@ -7117,8 +6941,14 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	if (!_committed) {
 		HM_ONCE("a command buffer was waited on for scheduling before it was committed; Metal would wait for ever, "
 			"this plug-in returns\n");
+		return;
 	}
-	/* committed: hakios_metal_cb_commit returned with it scheduled, so there is nothing left to wait for */
+	if (_sent != NULL) {
+		/* Re-signal so waitUntilCompleted (or repeat waits) can still consume the gate */
+		dispatch_semaphore_wait(_sent, DISPATCH_TIME_FOREVER);
+		dispatch_semaphore_signal(_sent);
+	}
+	hakios_metal_cb_wait_scheduled(_cb);
 }
 
 - (void)waitUntilCompleted
@@ -7159,6 +6989,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	NSArray *scheduled;
 
 	@synchronized (self) {
+		_scheduledDelivered = YES;
 		scheduled = _scheduled;
 		_scheduled = nil;
 	}
@@ -7196,7 +7027,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		return;
 	}
 	@synchronized (self) {
-		if (!_committed) {
+		if (!_scheduledDelivered) {
 			if (_scheduled == nil) {
 				_scheduled = [[NSMutableArray alloc] init];
 			}
