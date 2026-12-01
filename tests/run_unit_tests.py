@@ -1275,8 +1275,8 @@ class TestRootfsTweaksAndCryptex(unittest.TestCase):
             self.assertTrue(os.path.isfile(staged_depac))
             with open(staged_args, 'r', encoding='utf-8') as f:
                 args_txt = f.read()
-            self.assertIn('metal_gmem=1', args_txt)
-            self.assertIn('metal_gmem_draws=56', args_txt)
+            self.assertIn('metal_defer=1', args_txt)
+            self.assertIn('metal_gmem=0', args_txt)
 
     def test_zz_0108_and_hakios_metal_ipados26_fixes(self):
         p108 = os.path.join(PATCHES_DIR, 'zz-0108-ipados26-touch-sandbox-stage.patch')
@@ -1299,6 +1299,8 @@ class TestRootfsTweaksAndCryptex(unittest.TestCase):
             hm_ca = f.read()
         self.assertIn('setResponsibleTaskIDs:(const uint32_t *)taskIDs count:(uint32_t)count', hm_ca)
         self.assertIn('hm_iogpu_peer_types', hm_ca)
+        self.assertIn('hakios_metal_cb_commit2', hm_ca)
+        self.assertIn('hakios_metal_cb_wait_scheduled', hm_ca)
 
         with open(os.path.join(REPO_ROOT, 'hakios-metal', 'src', 'texture.cpp'), 'r', encoding='utf-8') as f:
             tex_cpp = f.read()
