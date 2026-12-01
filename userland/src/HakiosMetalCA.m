@@ -686,6 +686,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 
 /* --- the classes ------------------------------------------------------------------------------------------- */
 
+@class HakiosMetalBuffer;
 @class HakiosMetalCommandQueue;
 @class HakiosMetalCommandBuffer;
 
