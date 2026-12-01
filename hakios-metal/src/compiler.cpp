@@ -1526,7 +1526,10 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
             }
         }
         std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known);
-        if (with == nullptr || with->stage.k.pvtmemSize == 0 || !theCompilerLocked()->has_preamble || with->words.size() > 2048) {
+        // Only retry without preamble when register pressure (maxReg >= 16) actually caused spilling; small local-array
+        // allocas (e.g. specialized A2Xghfc with maxReg 2..7 and pvtmemSize 512) cannot be removed by disabling preamble
+        // and would otherwise compile every specialized uber-shader variant twice.
+        if (with == nullptr || with->stage.k.pvtmemSize == 0 || with->stage.k.maxReg < 16 || !theCompilerLocked()->has_preamble || with->words.size() > 2048) {
             chosen = std::move(with);
         } else {
             theCompilerLocked()->has_preamble = false;

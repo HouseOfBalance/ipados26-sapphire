@@ -31,10 +31,11 @@ inline constexpr uint32_t kChipId = 0x06010001;             // Sapphire: Adreno 
 inline constexpr bool kHasLpac = false;                      // Adreno 610 has no LPAC
 inline constexpr bool kSupportsDoubleThreadsize = false;     // Adreno 610: single threadsize
 inline constexpr bool kHasTexFilterCubic = false;            // Adreno 610: no cubic texture filter (a650+/gen3+)
-inline constexpr uint32_t kInstrCacheSize = 64;              // Adreno 610 (a6xx_gen1_low)
+inline constexpr uint32_t kInstrCacheSize = 31;              // Adreno 610 (a6xx_gen1_low: 32-unit icache, max safe preload 31)
+inline constexpr uint32_t kRegSizeVec4 = 48;                 // Adreno 610 (a6xx_gen1_low: halved 48-vec4 register file vs 96 on gen1/gen4)
 inline constexpr uint32_t kFibersPerSp = 128 * 16;           // Adreno 610: 2048 fibers/SP
 inline constexpr uint32_t kNumSpCores = 1;                   // Adreno 610: 1 SP core
-inline constexpr uint32_t kCsSharedMemSize = 32 * 1024;      // not-in-headers: freedreno_devices.py (cs_shared_mem_size)
+inline constexpr uint32_t kCsSharedMemSize = 16 * 1024;      // not-in-headers: freedreno_devices.py GPUId(610) cs_shared_mem_size = 16 KiB
 inline constexpr uint32_t kThreadsizeBase = 64;              // not-in-headers: freedreno_devices.py A6xxGPUInfo default threadsize_base
 inline constexpr uint32_t kMaxWaves = 16;                    // not-in-headers: freedreno_devices.py A6xxGPUInfo default max_waves
 inline constexpr uint32_t kWaveGranularity = 1;              // Adreno 610 (a6xx_gen1_low)

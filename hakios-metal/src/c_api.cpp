@@ -372,7 +372,24 @@ void hakios_metal_kernel_threadgroup_size(hakios_metal_kernel* k, unsigned size[
     for (int i = 0; i < 3; i++) size[i] = k->kernel->kernel.localSizeVariable ? 0 : k->kernel->kernel.localSize[i];
 }
 
-unsigned hakios_metal_kernel_max_threads(hakios_metal_kernel*) { return compute::kMaxLocalThreads; }
+unsigned hakios_metal_kernel_max_threads(hakios_metal_kernel* k) {
+    if (k == nullptr) return compute::kMaxLocalThreads;
+    // Adreno 610 (a6xx_gen1_low) has a halved 48-vec4 register file and THREAD64 only (no doubleThreadsize).
+    // A compute workgroup that executes a barrier (e.g. QuartzCore compute_average_luma / compute_sum_luma)
+    // must fit all of its waves simultaneously on the single SP; exceeding kRegSizeVec4 / regFootprint waves
+    // permanently deadlocks the SP at air.wg.barrier (2 s GPU reset). Round down to a power of two >= waveSize
+    // so binary-tree threadgroup reductions pick a valid power-of-2 group size.
+    const Kernel& kern = k->kernel->kernel;
+    const uint32_t waveSize = kern.doubleThreadsize ? (2u * a6xx::kThreadsizeBase) : a6xx::kThreadsizeBase;
+    const uint32_t fullRegs = kern.maxReg >= 0 ? uint32_t(kern.maxReg + 1) : 1u;
+    const uint32_t halfAsFull = kern.maxHalfReg >= 0 ? uint32_t((kern.maxHalfReg + 2) / 2) : 0u;
+    const uint32_t regFootprint = kern.mergedRegs ? std::max(fullRegs, halfAsFull) : (fullRegs + halfAsFull);
+    const uint32_t maxWaves = std::min(a6xx::kMaxWaves, std::max(1u, a6xx::kRegSizeVec4 / regFootprint));
+    const uint32_t maxThreads = std::min(compute::kMaxLocalThreads, maxWaves * waveSize);
+    uint32_t pow2 = waveSize;
+    while (pow2 * 2u <= maxThreads) pow2 *= 2u;
+    return pow2;
+}
 unsigned hakios_metal_kernel_execution_width(hakios_metal_kernel* k) { return k->kernel->kernel.doubleThreadsize ? 128 : 64; }
 unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel* k) { return k->kernel->threadgroupBytes; }
 

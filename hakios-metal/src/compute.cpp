@@ -426,8 +426,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         uint32_t v[2] = {spCsConfig(nibo, k.numSamp, k.numSamp), k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN
         stream.registers(REG_A6XX_SP_CS_CONFIG, v, 2);
     }
+    // Devices without doubleThreadsize (Adreno 610 / a6xx_gen1_low) read the compute threadsize from
+    // HLSQ_FS_CNTL_0.THREADSIZE while SP_CS_CTRL_REG0.THREADSIZE and HLSQ_CS_CNTL_1.THREADSIZE must both be
+    // set to THREAD128 (Mesa fd6_program.cc:174, fd6_compute.cc:103-115, tu_shader.cc:1303-1312 & 1511-1526).
+    const a6xx_threadsize csThreadsize = a6xx::kSupportsDoubleThreadsize ? threadsize : THREAD128;
     reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
-        spCsCtrlReg0(uint32_t(k.maxReg + 1), uint32_t(k.maxHalfReg + 1), k.branchstackHw, threadsize, k.mergedRegs, k.earlyPreamble));
+        spCsCtrlReg0(uint32_t(k.maxReg + 1), uint32_t(k.maxHalfReg + 1), k.branchstackHw, csThreadsize, k.mergedRegs, k.earlyPreamble));
     // the shared memory and constant split, in both the SP's and (gen4's) the HLSQ's copy, the same value: Gallium gives
     // the HLSQ the real size where computerator writes 1, and the one that is right when they disagree is not measured
     uint32_t ctrl1 = spCsCtrlReg1(shared, k.constlen);
@@ -439,10 +443,11 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         reg(stream, REG_A6XX_HLSQ_FS_CNTL_0, A6XX_HLSQ_FS_CNTL_0_THREADSIZE(threadsize));
     }
     {
-        uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(threadsize)};
+        uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(csThreadsize)};
         stream.registers(REG_A6XX_HLSQ_CS_CNTL_0, v, 2);   // HLSQ_CS_CNTL_0, HLSQ_CS_CNTL_1
         if (a6xx::kHasLpac && o.hlsqCopies) {
-            stream.registers(REG_A6XX_SP_CS_CNTL_0, v, 2); // SP_CS_CNTL_0, SP_CS_CNTL_1 (has_lpac)
+            uint32_t spv[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(threadsize)};
+            stream.registers(REG_A6XX_SP_CS_CNTL_0, spv, 2); // SP_CS_CNTL_0, SP_CS_CNTL_1 (has_lpac)
         }
     }
     {

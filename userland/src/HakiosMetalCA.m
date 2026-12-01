@@ -2910,7 +2910,7 @@ _Static_assert((NSUInteger)MTLFeatureSet_iOS_GPUFamily1_v1 == 0 &&
  * to accept it; a buffer longer than the kernel gives is refused at -newBufferWithLength:options:, with the reason. */
 - (uint64_t)maxBufferLength { return 256ULL << 20; }
 - (uint64_t)recommendedMaxWorkingSetSize { return 512ULL << 20; }
-- (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+- (NSUInteger)maxThreadgroupMemoryLength { return 16384; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier1; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
 - (NSUInteger)maxArgumentBufferSamplerCount { return 16; }
@@ -8029,6 +8029,14 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	 * buffer slot the kernel declares so optional slots read zeros and discard dummy writes instead of failing. */
 	{
 		hakios_metal_kernel *kern = [_pipeline hakiosKernel];
+		const unsigned maxTg = hakios_metal_kernel_max_threads(kern);
+		const uint64_t tgThreads = (uint64_t)t[0] * (uint64_t)t[1] * (uint64_t)t[2];
+
+		if (tgThreads > maxTg) {
+			HM_ONCE("skipping compute dispatch of %s (%ux%ux%u = %llu threads exceeds Adreno 610 occupancy cap %u)\n",
+				hakios_metal_kernel_name(kern), t[0], t[1], t[2], (unsigned long long)tgThreads, maxTg);
+			return;
+		}
 		const unsigned rcount = hakios_metal_kernel_resource_count(kern);
 		HakiosMetalDevice *hdev = (HakiosMetalDevice *)[self device];
 

@@ -82,8 +82,18 @@ MESA_ARCHIVES=(
 )
 [[ -f "$MESA_BUILD/src/util/libmesa_util_sse41.a" ]] && MESA_ARCHIVES+=("$MESA_BUILD/src/util/libmesa_util_sse41.a")
 
-CACHE_BUILD=$(cat "$REPO/hakios-metal/src/compiler.cpp" "$REPO"/hakios-metal/include/hakios-metal/*.hpp "${MESA_ARCHIVES[@]}" 2>/dev/null \
-	| (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-24)
+# Hash deterministic compiler/frontend sources instead of raw .a archives (whose ar headers embed build timestamps
+# whenever mk-mesa.sh refreshes libair.a, which previously invalidated the entire on-disk shader cache on every CI build).
+CACHE_BUILD=$(
+	{
+		cat "$REPO/hakios-metal/src/compiler.cpp" \
+			"$REPO"/hakios-metal/include/hakios-metal/*.hpp \
+			"$REPO/userland/mk-mesa.sh" \
+			"$REPO"/userland/mesa/*.patch \
+			"$REPO"/userland/mesa/air/*.c \
+			"$REPO"/userland/mesa/air/*.h 2>/dev/null
+	} | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-24
+)
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

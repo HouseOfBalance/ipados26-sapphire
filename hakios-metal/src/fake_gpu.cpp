@@ -668,9 +668,15 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
         return false;
     }
     if (!a6xx::kSupportsDoubleThreadsize) {
+        // On devices without doubleThreadsize (Adreno 610 / a6xx_gen1_low), SP_CS_CTRL_REG0 and HLSQ_CS_CNTL_1
+        // must both be programmed to THREAD128 while HLSQ_FS_CNTL_0 carries the actual single threadsize (THREAD64).
+        if (spThreads != THREAD128) {
+            fault("SP_CS_CTRL_REG0 and HLSQ_CS_CNTL_1 must use THREAD128 on GPUs without doubleThreadsize");
+            return false;
+        }
         uint32_t fsThreads = fieldOf(reg(REG_A6XX_HLSQ_FS_CNTL_0), A6XX_HLSQ_FS_CNTL_0_THREADSIZE__MASK, A6XX_HLSQ_FS_CNTL_0_THREADSIZE__SHIFT);
-        if (spThreads != fsThreads) {
-            fault("SP_CS_CTRL_REG0 and HLSQ_FS_CNTL_0 disagree about the thread size");
+        if (!written_.count(REG_A6XX_HLSQ_FS_CNTL_0) || fsThreads != THREAD64) {
+            fault("HLSQ_FS_CNTL_0 must carry THREAD64 on GPUs without doubleThreadsize");
             return false;
         }
     }

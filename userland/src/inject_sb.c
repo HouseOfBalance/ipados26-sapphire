@@ -445,8 +445,9 @@ hk_scan_wallpaper_dir(const char *dir, int depth, char best_path[1024], off_t *b
 		if (!is_img) {
 			continue;
 		}
-		if (strstr(ent->d_name, "Mask") != NULL || strstr(ent->d_name, "Patch") != NULL ||
-		    strstr(ent->d_name, "Edge") != NULL || strstr(ent->d_name, "Floating") != NULL) {
+		if (strstr(full, "Mask") != NULL || strstr(full, "Patch") != NULL ||
+		    strstr(full, "Edge") != NULL || strstr(full, "Floating") != NULL ||
+		    strstr(full, "Glass.HEIC") != NULL) {
 			continue;
 		}
 		if ((*logged)++ < 16) {
@@ -456,10 +457,15 @@ hk_scan_wallpaper_dir(const char *dir, int depth, char best_path[1024], off_t *b
 		if (strstr(full, "Thumbnail") != NULL || strstr(full, "thumbnail") != NULL || strstr(full, "Preview") != NULL) {
 			score /= 16;
 		}
-		if (strstr(full, "Lake And Mountains") != NULL || strstr(full, "Background Light") != NULL) {
-			score *= 4;
-		} else if (strstr(full, "iPad") != NULL || strstr(full, "Default") != NULL) {
+		if (strstr(full, "Background Light") != NULL) {
+			/* Pure opaque 1620x1080 stock iPadOS wallpaper (no alpha cutout aux image) */
+			score = score * 8 + 8000000;
+		} else if (strstr(full, "Background Dark") != NULL) {
+			score = score * 4 + 4000000;
+		} else if (strstr(full, "Lake And Mountains") != NULL) {
 			score *= 2;
+		} else if (strstr(full, "iPad") != NULL || strstr(full, "Default") != NULL) {
+			score += 262144;
 		}
 		if (strstr(full, "Dark") == NULL) {
 			score += 65536;
@@ -3384,6 +3390,73 @@ hk_count_cc_icons(const char *path)
 	return total;
 }
 
+/* All 53 bundles under /System/Library/ControlCenter/Bundles/ declare UIRequiredDeviceCapabilities = ["arm64e"].
+ * On ARMv8.0 Sapphire (no PAC hardware), MobileGestalt answers NO for "arm64e", causing CCSModuleRepository to
+ * reject all 53 modules (loadable=0) and ControlCenterUI to render an empty grey screen with iconLists=[[]].
+ * Strip only "arm64e" from CCSModuleMetadata capability sets while preserving real hardware capability checks. */
+static IMP orig_ccs_req_caps_for_info = NULL;
+static IMP orig_ccs_req_caps = NULL;
+static unsigned g_cc_arm64e_stripped = 0;
+
+static id
+hk_strip_arm64e_cap(id set)
+{
+	if (set == NULL || !RESPONDS(set, "containsObject:")) {
+		return set;
+	}
+	Class nsstr_cls = objc_getClass("NSString");
+	id arm64e = nsstr_cls != NULL ? SEND1(id, nsstr_cls, "stringWithUTF8String:", const char *, "arm64e") : NULL;
+	if (arm64e == NULL || !SEND1(BOOL, set, "containsObject:", id, arm64e)) {
+		return set;
+	}
+	id mut = RESPONDS(set, "mutableCopy") ? SEND(id, set, "mutableCopy") : NULL;
+	if (mut == NULL) {
+		return set;
+	}
+	SEND1(void, mut, "removeObject:", id, arm64e);
+	id clean = RESPONDS(mut, "copy") ? SEND(id, mut, "copy") : NULL;
+	SEND(void, mut, "release");
+	if (clean != NULL) {
+		SEND(id, clean, "autorelease");
+	}
+	if (++g_cc_arm64e_stripped == 1 || g_cc_arm64e_stripped == 53) {
+		say("hakios: cc-fix: stripped arm64e from CCSModuleMetadata capabilities (%u times so far)\n",
+		    g_cc_arm64e_stripped);
+	}
+	return clean != NULL ? clean : set;
+}
+
+static id
+hk_ccs_req_caps_for_info(id self, SEL sel, id info)
+{
+	id res = orig_ccs_req_caps_for_info != NULL
+	    ? ((id (*)(id, SEL, id))orig_ccs_req_caps_for_info)(self, sel, info) : NULL;
+	return hk_strip_arm64e_cap(res);
+}
+
+static id
+hk_ccs_req_caps(id self, SEL sel)
+{
+	id res = orig_ccs_req_caps != NULL
+	    ? ((id (*)(id, SEL))orig_ccs_req_caps)(self, sel) : NULL;
+	return hk_strip_arm64e_cap(res);
+}
+
+static void
+hk_install_cc_capability_hooks(const char *reason)
+{
+	if (orig_ccs_req_caps_for_info == NULL) {
+		orig_ccs_req_caps_for_info = replace_method_of_kind('+', "CCSModuleMetadata",
+		    "_requiredCapabilitiesForInfoDictionary:", 0, (IMP)hk_ccs_req_caps_for_info);
+	}
+	if (orig_ccs_req_caps == NULL) {
+		orig_ccs_req_caps = replace_method_of_kind('-', "CCSModuleMetadata",
+		    "requiredDeviceCapabilities", 0, (IMP)hk_ccs_req_caps);
+	}
+	say("hakios: cc-fix (%s): CCSModuleMetadata arm64e hooks installed (cls=%p, +info=%p, -caps=%p)\n",
+	    reason, (void *)objc_getClass("CCSModuleMetadata"), (void *)orig_ccs_req_caps_for_info, (void *)orig_ccs_req_caps);
+}
+
 /* If ControlsIconState.plist was persisted empty (iconLists: [[]]) during an earlier broken boot, unlink it before
  * ControlCenterUI initializes so ControlsIconModelLoader regenerates the default iPadOS 26 tiles cleanly. */
 static void
@@ -3726,9 +3799,19 @@ hakios_try_install_hooks(const char *reason, bool force_timeout)
 		g_hooked_coversheet = true;
 	}
 
+	{
+		static bool g_hooked_cc_services = false;
+		if (!g_hooked_cc_services && (force_timeout || objc_getClass("CCSModuleMetadata") != NULL)) {
+			hk_install_cc_capability_hooks(reason);
+			if (orig_ccs_req_caps_for_info != NULL || orig_ccs_req_caps != NULL || force_timeout) {
+				g_hooked_cc_services = true;
+			}
+		}
+		all_groups = g_hooked_quartzcore && g_hooked_uikit && g_hooked_springboard &&
+		    g_hooked_splashboard && g_hooked_coversheet && g_hooked_cc_services;
+	}
+
 	core_ready = (g_hooked_quartzcore && g_hooked_uikit && g_hooked_springboard) || force_timeout;
-	all_groups = g_hooked_quartzcore && g_hooked_uikit && g_hooked_springboard &&
-	    g_hooked_splashboard && g_hooked_coversheet;
 
 	pthread_mutex_unlock(&g_install_mutex);
 
