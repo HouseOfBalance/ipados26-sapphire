@@ -1306,6 +1306,45 @@ static void (*original_gr_set_state)(id self, SEL selector, long state);
 static uint64_t hakios_mono_ns(void);
 
 /*
+ * Boot #21: where do touches stop? Boot #20 had real taps after the main queue was alive (kernel "touch 0 down/up", y~300)
+ * and no TOUCH line at all. Counted here, and said in every heartbeat:
+ *   hid    -[UIApplication _handleHIDEvent:] calls (UIKit's entry for what backboardd delivers), by IOHIDEvent type
+ *   digi   ... of them digitizer events (type 11)
+ *   send   -[UIApplication sendEvent:] calls, any UIEvent type
+ *   touch  ... of them UIEventTypeTouches (0)
+ * hid=0 means backboardd delivers nothing to SpringBoard; hid>0 with send=0 means UIKit drops it before sendEvent:
+ * (hit-test, display match); send>0 with touch=0 means another UIEvent type; touch>0 puts the TOUCH lines back in play.
+ */
+static _Atomic uint32_t g_n_hid, g_n_digi, g_n_send, g_n_touch;
+static void (*original_handle_hid)(id self, SEL selector, void *hid_event);
+static int (*p_IOHIDEventGetType)(void *event);
+
+static void
+hk_handle_hid_event(id self, SEL selector, void *hid_event)
+{
+	uint32_t n = atomic_fetch_add_explicit(&g_n_hid, 1, memory_order_relaxed);
+	int type = -1;
+
+	if (hid_event != NULL) {
+		if (p_IOHIDEventGetType == NULL) {
+			p_IOHIDEventGetType = (int (*)(void *))dlsym(RTLD_DEFAULT, "IOHIDEventGetType");
+		}
+		if (p_IOHIDEventGetType != NULL) {
+			type = p_IOHIDEventGetType(hid_event);
+		}
+	}
+	if (type == 11) {
+		atomic_fetch_add_explicit(&g_n_digi, 1, memory_order_relaxed);
+	}
+	if (n < 40 || (type == 11 && atomic_load_explicit(&g_n_digi, memory_order_relaxed) <= 40)) {
+		say("hakios: HID #%u type=%d\n", n + 1, type);
+	}
+	if (original_handle_hid != NULL) {
+		original_handle_hid(self, selector, hid_event);
+	}
+}
+
+/*
  * Boot #20: what the gesture recognizers do with a touch. A state of Began (1), Ended/Recognized (3), Cancelled (4)
  * or Failed (5) is logged, with the view, for 3 s after each touch that reaches -[UIApplication sendEvent:], 300
  * lines at most. A tap on an icon that arrives (TOUCH lines) but whose recognizer only ever fails is not an input
@@ -1329,6 +1368,17 @@ hk_gr_set_state(id self, SEL selector, long state)
 static void
 hk_app_send_event(id self, SEL selector, id event)
 {
+	if (event != NULL) {
+		long t = RESPONDS(event, "type") ? SEND(long, event, "type") : -1;
+		uint32_t n = atomic_fetch_add_explicit(&g_n_send, 1, memory_order_relaxed);
+
+		if (t == 0) {
+			atomic_fetch_add_explicit(&g_n_touch, 1, memory_order_relaxed);
+		}
+		if (n < 24) {
+			say("hakios: SEND #%u uitype=%ld class=%s\n", n + 1, t, object_getClassName(event));
+		}
+	}
 	if (event != NULL && RESPONDS(event, "type") && SEND(long, event, "type") == 0) {
 		atomic_store_explicit(&g_gr_until_ns, hakios_mono_ns() + 3ULL * NSEC_PER_SEC, memory_order_relaxed);
 	}
@@ -2960,10 +3010,13 @@ startup_stall_watch(void *argument)
 	thread_t mthread = (thread_t)(uintptr_t)argument;
 
 	/* a line every 10 s for 3 minutes, from this thread, whatever the main queue does: it says which sinks live */
-	for (unsigned step = 1; step <= 18; step++) {
+	for (unsigned step = 1; step <= 36; step++) {
 		sleep(10);
 		if (atomic_load_explicit(&g_mainq_alive, memory_order_acquire) != 0) {
-			say("hakios: hb %us main queue alive (fd 2 %s)\n", step * 10, fcntl(2, F_GETFD) < 0 ? "closed" : "open");
+			say("hakios: hb %us main queue alive (fd 2 %s) hid=%u digi=%u send=%u touch=%u\n", step * 10,
+		    fcntl(2, F_GETFD) < 0 ? "closed" : "open", atomic_load_explicit(&g_n_hid, memory_order_relaxed),
+		    atomic_load_explicit(&g_n_digi, memory_order_relaxed), atomic_load_explicit(&g_n_send, memory_order_relaxed),
+		    atomic_load_explicit(&g_n_touch, memory_order_relaxed));
 			continue;
 		}
 		say("hakios: SpringBoard main queue still blocked at %us (fd 2 %s):\n", step * 10,
@@ -3171,6 +3224,7 @@ hakios_try_install_hooks(const char *reason, bool force_timeout)
 		status_bar_fallback_is_split();
 		original_app_send_event = (void (*)(id, SEL, id))replace_method("UIApplication", "sendEvent:", 0, (IMP)hk_app_send_event);
 		original_gr_set_state = (void (*)(id, SEL, long))replace_method("UIGestureRecognizer", "setState:", 0, (IMP)hk_gr_set_state);
+		original_handle_hid = (void (*)(id, SEL, void *))replace_method("UIApplication", "_handleHIDEvent:", 0, (IMP)hk_handle_hid_event);
 		/*
 		 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
 		 * hooking them here in the SpringBoard process covers both the status bar and any app that
