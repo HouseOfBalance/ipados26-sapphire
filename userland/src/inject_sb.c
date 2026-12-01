@@ -3326,79 +3326,109 @@ hk_start_wake_commit_watch(void)
 	dispatch_resume(wake_timer);
 }
 
-static void
-hk_probe_control_center(void)
-{
-	static const char *const cc_classes[] = {
-		"SBControlCenterController",
-		"CCUIMainViewController",
-		"CCUIModuleInstanceManager",
-		"CCSModuleRepository",
-		"CCSModuleSettingsProvider",
-	};
+static const char *const kCCIconStatePath = "/private/var/mobile/Library/ControlCenter/ControlsIconState.plist";
+static const char *const kCCDesiredStatePath = "/private/var/mobile/Library/ControlCenter/ControlsDesiredIconState.plist";
+static const char *const kCCMigrationPath = "/private/var/mobile/Library/ControlCenter/ControlsMigrationSettings.plist";
 
-	for (size_t i = 0; i < sizeof(cc_classes) / sizeof(cc_classes[0]); i++) {
-		Class cls = objc_getClass(cc_classes[i]);
-		if (cls == NULL) {
-			say("hakios: cc-probe: %s -> nil\n", cc_classes[i]);
-			continue;
-		}
-		id inst = NULL;
-		if (class_getClassMethod(cls, sel_registerName("sharedInstanceIfExists"))) {
-			inst = SEND(id, cls, "sharedInstanceIfExists");
-		} else if (class_getClassMethod(cls, sel_registerName("sharedInstance"))) {
-			inst = SEND(id, cls, "sharedInstance");
-		} else if (class_getClassMethod(cls, sel_registerName("sharedProvider"))) {
-			inst = SEND(id, cls, "sharedProvider");
-		}
-		unsigned mcnt = 0;
-		Method *mlist = class_copyMethodList(cls, &mcnt);
-		char buf[512] = "";
-		for (unsigned m = 0; m < mcnt && strlen(buf) < 420; m++) {
-			const char *mn = sel_getName(method_getName(mlist[m]));
-			if (strstr(mn, "module") || strstr(mn, "Module") || strstr(mn, "default") ||
-			    strstr(mn, "Default") || strstr(mn, "reset") || strstr(mn, "Reset") ||
-			    strstr(mn, "migrat") || strstr(mn, "Migrat") || strstr(mn, "control") ||
-			    strstr(mn, "Control") || strstr(mn, "layout") || strstr(mn, "Layout") ||
-			    strstr(mn, "page") || strstr(mn, "Page")) {
-				strlcat(buf, buf[0] ? ", " : "", sizeof(buf));
-				strlcat(buf, mn, sizeof(buf));
-			}
-		}
-		free(mlist);
-		say("hakios: cc-probe: %s inst=%p methods=[%s]\n", cc_classes[i], (void *)inst, buf);
-		if (inst != NULL && strcmp(cc_classes[i], "CCSModuleSettingsProvider") == 0) {
-			if (RESPONDS(inst, "orderedFixedModuleIdentifiers")) {
-				id fixed = SEND(id, inst, "orderedFixedModuleIdentifiers");
-				say("hakios: cc-probe: orderedFixedModuleIdentifiers=%s\n", text_of(SEND(id, fixed, "description")));
-			}
-			if (RESPONDS(inst, "orderedUserEnabledModuleIdentifiers")) {
-				id usr = SEND(id, inst, "orderedUserEnabledModuleIdentifiers");
-				say("hakios: cc-probe: orderedUserEnabledModuleIdentifiers=%s\n", text_of(SEND(id, usr, "description")));
-			}
-		}
-		if (inst != NULL && strcmp(cc_classes[i], "SBControlCenterController") == 0 &&
-		    RESPONDS(inst, "_controlCenterViewController")) {
-			id mvc = SEND(id, inst, "_controlCenterViewController");
-			if (mvc != NULL) {
-				unsigned vcnt = 0;
-				Method *vlist = class_copyMethodList(object_getClass(mvc), &vcnt);
-				char vbuf[512] = "";
-				for (unsigned m = 0; m < vcnt && strlen(vbuf) < 420; m++) {
-					const char *mn = sel_getName(method_getName(vlist[m]));
-					if (strstr(mn, "module") || strstr(mn, "Module") || strstr(mn, "default") ||
-					    strstr(mn, "Default") || strstr(mn, "reset") || strstr(mn, "Reset") ||
-					    strstr(mn, "page") || strstr(mn, "Page") || strstr(mn, "icon") || strstr(mn, "Icon") ||
-					    strstr(mn, "folder") || strstr(mn, "Folder")) {
-						strlcat(vbuf, vbuf[0] ? ", " : "", sizeof(vbuf));
-						strlcat(vbuf, mn, sizeof(vbuf));
-					}
+/* Count total control icons across iconLists in ControlsIconState.plist (-1 if missing/unreadable, 0 if empty). */
+static long
+hk_count_cc_icons(const char *path)
+{
+	struct stat st;
+	if (stat(path, &st) != 0 || st.st_size <= 0) {
+		return -1;
+	}
+	Class dict_cls = objc_getClass("NSDictionary");
+	Class str_cls = objc_getClass("NSString");
+	if (dict_cls == NULL || str_cls == NULL) {
+		return -1;
+	}
+	id path_str = SEND1(id, SEND(id, str_cls, "alloc"), "initWithUTF8String:", const char *, path);
+	if (path_str == NULL) {
+		return -1;
+	}
+	id dict = SEND1(id, SEND(id, dict_cls, "alloc"), "initWithContentsOfFile:", id, path_str);
+	SEND(void, path_str, "release");
+	if (dict == NULL) {
+		return -1;
+	}
+	long total = 0;
+	id key_lists = SEND1(id, SEND(id, str_cls, "alloc"), "initWithUTF8String:", const char *, "iconLists");
+	if (key_lists != NULL) {
+		id lists = SEND1(id, dict, "objectForKey:", id, key_lists);
+		SEND(void, key_lists, "release");
+		if (lists != NULL && RESPONDS(lists, "count") && RESPONDS(lists, "objectAtIndex:")) {
+			unsigned long nlists = SEND(unsigned long, lists, "count");
+			for (unsigned long i = 0; i < nlists; i++) {
+				id page = SEND1(id, lists, "objectAtIndex:", unsigned long, i);
+				if (page != NULL && RESPONDS(page, "count")) {
+					total += (long)SEND(unsigned long, page, "count");
 				}
-				free(vlist);
-				say("hakios: cc-probe: mvc=%s(%p) methods=[%s]\n", object_getClassName(mvc), (void *)mvc, vbuf);
 			}
 		}
 	}
+	SEND(void, dict, "release");
+	return total;
+}
+
+/* If ControlsIconState.plist was persisted empty (iconLists: [[]]) during an earlier broken boot, unlink it before
+ * ControlCenterUI initializes so ControlsIconModelLoader regenerates the default iPadOS 26 tiles cleanly. */
+static void
+hk_reset_empty_control_center_early(void)
+{
+	long icons = hk_count_cc_icons(kCCIconStatePath);
+	if (icons == 0) {
+		int r1 = unlink(kCCIconStatePath);
+		int r2 = unlink(kCCDesiredStatePath);
+		int r3 = unlink(kCCMigrationPath);
+		say("hakios: cc-fix: unlinked empty ControlsIconState.plist (0 icons) before ControlCenterUI init (unlink=%d,%d,%d)\n",
+		    r1, r2, r3);
+	} else {
+		say("hakios: cc-fix: early ControlsIconState.plist check: icon_count=%ld\n", icons);
+	}
+}
+
+static void
+hk_verify_control_center(void)
+{
+	long icons = hk_count_cc_icons(kCCIconStatePath);
+	say("hakios: cc-fix: post-boot ControlsIconState.plist icon_count=%ld\n", icons);
+	if (icons > 0) {
+		return;
+	}
+	Class sbcc_cls = objc_getClass("SBControlCenterController");
+	if (sbcc_cls == NULL || !class_getClassMethod(sbcc_cls, sel_registerName("sharedInstanceIfExists"))) {
+		return;
+	}
+	id sbcc = SEND(id, sbcc_cls, "sharedInstanceIfExists");
+	if (sbcc == NULL) {
+		say("hakios: cc-fix: SBControlCenterController not yet instantiated\n");
+		return;
+	}
+	id mvc = NULL;
+	if (RESPONDS(sbcc, "viewController")) {
+		mvc = SEND(id, sbcc, "viewController");
+	} else if (RESPONDS(sbcc, "_controlCenterViewController")) {
+		mvc = SEND(id, sbcc, "_controlCenterViewController");
+	}
+	if (mvc == NULL) {
+		say("hakios: cc-fix: SBControlCenterController has nil viewController\n");
+		return;
+	}
+	if (RESPONDS(mvc, "resetToDefaultLayout")) {
+		say("hakios: cc-fix: invoking -[%s resetToDefaultLayout]\n", object_getClassName(mvc));
+		SEND(void, mvc, "resetToDefaultLayout");
+	} else if (RESPONDS(mvc, "resetToDefaultLayoutWithCompletionHandler:")) {
+		say("hakios: cc-fix: invoking -[%s resetToDefaultLayoutWithCompletionHandler:nil]\n", object_getClassName(mvc));
+		SEND1(void, mvc, "resetToDefaultLayoutWithCompletionHandler:", void *, NULL);
+	} else {
+		say("hakios: cc-fix: %s has no resetToDefaultLayout selector\n", object_getClassName(mvc));
+		return;
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		say("hakios: cc-fix: after resetToDefaultLayout ControlsIconState.plist icon_count=%ld\n",
+		    hk_count_cc_icons(kCCIconStatePath));
+	});
 }
 
 static void
@@ -3418,7 +3448,7 @@ hakios_runtime_once_fn(void)
 		ui_lite();
 		hk_start_wake_commit_watch();
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-			hk_probe_control_center();
+			hk_verify_control_center();
 		});
 	});
 	wallpaper_cache();
@@ -3750,6 +3780,7 @@ hakios_springboard_init_once(void)
 	}
 	say_fd = 2;
 	caenv();
+	hk_reset_empty_control_center_early();
 	pthread_once(&g_tb_once, hakios_init_timebase_once);
 	g_init_start_ns = hakios_mono_ns();
 	if (pthread_main_np() != 0) {

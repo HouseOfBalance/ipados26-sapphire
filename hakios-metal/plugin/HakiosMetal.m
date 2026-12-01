@@ -1109,22 +1109,22 @@ deviceDefaultSamplePositions(__unused id self, __unused SEL _cmd, MTLSamplePosit
 	}
 }
 
-_Static_assert(MTLGPUFamilyApple1 == 1001 && MTLGPUFamilyApple4 == 1004 &&
+_Static_assert(MTLGPUFamilyApple1 == 1001 && MTLGPUFamilyApple2 == 1002 &&
     MTLGPUFamilyCommon1 == 3001 && MTLGPUFamilyCommon2 == 3002,
     "MTLGPUFamily constants match Apple's ABI");
 #if TARGET_OS_IPHONE
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 _Static_assert((NSUInteger)MTLFeatureSet_iOS_GPUFamily1_v1 == 0 &&
-    (NSUInteger)MTLFeatureSet_iOS_GPUFamily4_v2 == 15 &&
-    (NSUInteger)MTLFeatureSet_iOS_GPUFamily5_v1 == 16,
-    "MTLFeatureSet iOS GPUFamily1_v1..GPUFamily4_v2 span 0..15 contiguously");
+    (NSUInteger)MTLFeatureSet_iOS_GPUFamily2_v5 == 13 &&
+    (NSUInteger)MTLFeatureSet_iOS_GPUFamily3_v4 == 14 &&
+    (NSUInteger)MTLFeatureSet_iOS_GPUFamily4_v2 == 15,
+    "MTLFeatureSet iOS GPUFamily1..2 constants match Apple's ABI");
 #pragma clang diagnostic pop
 #endif
 
-/* Advertise Apple1..Apple4 (Apple A12 / iPad11,6 native family) and Common1..Common2 consistently with HakiosMetalCA.m,
- * while gating off optional Apple4 sub-features (tile shaders, imageblocks, raster order groups, programmable sample
- * positions, non-uniform threadgroup sizes) that Adreno sysmem / HakiosMetal does not execute. */
+/* Advertise Apple1..Apple2 and Common1..Common2 consistently with HakiosMetalCA.m, keeping QuartzCore off
+ * Apple4 imageblock compute (variable_blur_copy_base_mip_compute) and Apple3 two-plane XR10 (550 / 'b3a8'). */
 /*
  * iPadOS 26.1: +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] and
  * -[_MTLDevice architecture] call [device targetDeviceArchitecture] (nil-stub on _MTLDevice).
@@ -1153,14 +1153,28 @@ deviceTargetDeviceArchitecture(__unused id self, __unused SEL _cmd)
 static BOOL
 deviceSupportsFamily(__unused id self, __unused SEL _cmd, NSInteger family)
 {
-	return (family >= (NSInteger)MTLGPUFamilyApple1 && family <= (NSInteger)MTLGPUFamilyApple4) ||
+	return (family >= (NSInteger)MTLGPUFamilyApple1 && family <= (NSInteger)MTLGPUFamilyApple2) ||
 	    family == (NSInteger)MTLGPUFamilyCommon1 || family == (NSInteger)MTLGPUFamilyCommon2;
 }
 
 static BOOL
 deviceSupportsFeatureSet(__unused id self, __unused SEL _cmd, NSUInteger set)
 {
-	return set <= 15;
+	switch (set) {
+	case 0:
+	case 1:
+	case 2:
+	case 3:
+	case 5:
+	case 6:
+	case 8:
+	case 9:
+	case 12:
+	case 13:
+		return YES;
+	default:
+		return NO;
+	}
 }
 
 static NSError *

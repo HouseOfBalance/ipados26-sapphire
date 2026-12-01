@@ -2807,7 +2807,7 @@ hm_bb_patch_iokit_legacy_abi(void)
 	}
 	_target.name = _targetName;
 	_zeroBufferLock = [[NSLock alloc] init];
-	hm_print("device: %s on IOAcceleratorES service %#x; the compiler is %s; feature profile 1 (Apple1..Apple4 and "
+	hm_print("device: %s on IOAcceleratorES service %#x; the compiler is %s; feature profile 1 (Apple1..Apple2 and "
 		 "Common1..Common2, cache ABI %s); metal+boot args: \"%s\"; pipelines.%s is the precompiled pipeline library\n",
 		 [_name UTF8String], (unsigned)port,
 		 hakios_metal_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
@@ -2855,36 +2855,55 @@ hm_bb_patch_iokit_legacy_abi(void)
 	return buf;
 }
 
-_Static_assert(MTLGPUFamilyApple1 == 1001 && MTLGPUFamilyApple4 == 1004 &&
+_Static_assert(MTLGPUFamilyApple1 == 1001 && MTLGPUFamilyApple2 == 1002 &&
 	       MTLGPUFamilyCommon1 == 3001 && MTLGPUFamilyCommon2 == 3002,
 	       "MTLGPUFamily constants match Apple's ABI");
 #if TARGET_OS_IPHONE
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 _Static_assert((NSUInteger)MTLFeatureSet_iOS_GPUFamily1_v1 == 0 &&
-	       (NSUInteger)MTLFeatureSet_iOS_GPUFamily4_v2 == 15 &&
-	       (NSUInteger)MTLFeatureSet_iOS_GPUFamily5_v1 == 16,
-	       "MTLFeatureSet iOS GPUFamily1_v1..GPUFamily4_v2 span 0..15 contiguously");
+	       (NSUInteger)MTLFeatureSet_iOS_GPUFamily2_v5 == 13 &&
+	       (NSUInteger)MTLFeatureSet_iOS_GPUFamily3_v4 == 14 &&
+	       (NSUInteger)MTLFeatureSet_iOS_GPUFamily4_v2 == 15,
+	       "MTLFeatureSet iOS GPUFamily1..2 constants match Apple's ABI");
 #pragma clang diagnostic pop
 #endif
 
 /* The profile is what -[_MTLDevice initLimits] switches on: measured on the phone, 0, 1 and 4 to 9 fill the limits
  * table and 2, 3 and 10 to 12 abort inside Apple on _limits.maxColorAttachments > 0. Keeping featureProfile at 1
- * initializes _MTLDevice's _limits safely while -supportsFamily: and -supportsFeatureSet: below advertise Apple1..Apple4
- * (iPad11,6 / Apple A12 native GPU family) and Common1..Common2, with Apple4 optional sub-features (tile shaders,
- * imageblocks, raster order groups, programmable sample positions, non-uniform threadgroup sizes) explicitly gated off
- * so QuartzCore / CoreImage / MPS stay on vertex + fragment + framebuffer-fetch + compute paths. */
+ * initializes _MTLDevice's _limits safely while -supportsFamily: and -supportsFeatureSet: below advertise Apple1..Apple2
+ * and Common1..Common2:
+ * - Gating off Apple4 (1004) keeps QuartzCore out of create_variable_blur_mip_surface_compute (which requires
+ *   air.imageblock in variable_blur_copy_base_mip_compute and aborts backboardd) so it uses the fragment variable-blur
+ *   fallback cleanly.
+ * - Gating off Apple3 (1003) keeps QuartzCore off MTLPixelFormatRGB10A8_2P_XR10 (550 / 'b3a8' two-plane XR10), which
+ *   Adreno 610 cannot sample natively as 10-bit XR + separate 8-bit alpha without channel/stripe corruption.
+ * - Keeping Apple1..Apple2 preserves ASTC icons, FP16, and framebuffer fetch. */
 - (NSUInteger)featureProfile { return 1; }
 
 - (BOOL)supportsFamily:(MTLGPUFamily)family
 {
-	return (family >= MTLGPUFamilyApple1 && family <= MTLGPUFamilyApple4) ||
+	return (family >= MTLGPUFamilyApple1 && family <= MTLGPUFamilyApple2) ||
 	       family == MTLGPUFamilyCommon1 || family == MTLGPUFamilyCommon2;
 }
 
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
 {
-	return (NSUInteger)featureSet <= 15;
+	switch ((NSUInteger)featureSet) {
+	case 0:  /* iOS_GPUFamily1_v1 */
+	case 1:  /* iOS_GPUFamily2_v1 */
+	case 2:  /* iOS_GPUFamily1_v2 */
+	case 3:  /* iOS_GPUFamily2_v2 */
+	case 5:  /* iOS_GPUFamily1_v3 */
+	case 6:  /* iOS_GPUFamily2_v3 */
+	case 8:  /* iOS_GPUFamily1_v4 */
+	case 9:  /* iOS_GPUFamily2_v4 */
+	case 12: /* iOS_GPUFamily1_v5 */
+	case 13: /* iOS_GPUFamily2_v5 */
+		return YES;
+	default:
+		return NO;
+	}
 }
 
 /* Not measured: nothing has asked the kernel what one allocation may be. It only has to be non-zero for initLimits
@@ -8222,10 +8241,10 @@ hm_spec_off(void)
 - (void)hakiosKeepFragment:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count
 {
 	_specBinding = -1;
-	/* Never block CARenderServer's frame thread synchronously for 1.2 s while compiling an uncached uber-shader
-	 * variant; compile asynchronously on a dedicated serial queue (unless metal_spec_sync=1 is explicitly set) and
-	 * persist the compiled stage to /private/var/db/hakios-metal-cache so subsequent boots hit disk in <1 ms. */
-	_specSync = [air length] >= 65536 && hm_metal_arg_bool("metal_spec_sync", NO);
+	/* Always specialize >=64 KiB uber-shaders synchronously (unless metal_spec_sync=0 is explicitly set): the base
+	 * _program for >=64 KiB AIR is compiled with an all-zero placeholderUbo, so drawing it asynchronously produces
+	 * black/broken frames. Compiled stages persist in /private/var/db/hakios-metal-cache and hit disk in ~2-3 ms. */
+	_specSync = [air length] >= 65536 && hm_metal_arg_bool("metal_spec_sync", YES);
 	if (hm_spec_off() || ([air length] < 65536 && hakios_metal_program_stage_words(_program, 1) < 2048)) return;
 	for (unsigned i = 0; i < hakios_metal_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
