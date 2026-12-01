@@ -555,18 +555,15 @@ hk_poster_remote_view_did_load(id self, __unused SEL selector)
 		return;
 	}
 	((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setOpaque:"), YES);
-	struct { double x, y, w, h; } bounds = ((struct { double x, y, w, h; } (*)(id, SEL))objc_msgSend)(view, sel_registerName("bounds"));
-	if (bounds.w < 10.0 || bounds.h < 10.0) {
+	CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend)(view, sel_registerName("bounds"));
+	if (bounds.size.width < 10.0 || bounds.size.height < 10.0) {
 		Class scr_cls = objc_getClass("UIScreen");
 		id scr = scr_cls != NULL ? ((id (*)(Class, SEL))objc_msgSend)(scr_cls, sel_registerName("mainScreen")) : NULL;
 		if (scr != NULL) {
-			bounds = ((struct { double x, y, w, h; } (*)(id, SEL))objc_msgSend)(scr, sel_registerName("bounds"));
+			bounds = ((CGRect (*)(id, SEL))objc_msgSend)(scr, sel_registerName("bounds"));
 		}
-		if (bounds.w < 10.0 || bounds.h < 10.0) {
-			bounds.x = 0.0;
-			bounds.y = 0.0;
-			bounds.w = 540.0;
-			bounds.h = 1200.0;
+		if (bounds.size.width < 10.0 || bounds.size.height < 10.0) {
+			bounds = CGRectMake(0.0, 0.0, 540.0, 1200.0);
 		}
 	}
 
@@ -574,7 +571,7 @@ hk_poster_remote_view_did_load(id self, __unused SEL selector)
 	Class iv_cls = objc_getClass("UIImageView");
 	if (wp_img != NULL && iv_cls != NULL) {
 		id iv = ((id (*)(Class, SEL))objc_msgSend)(iv_cls, sel_registerName("alloc"));
-		iv = ((id (*)(id, SEL, typeof(bounds)))objc_msgSend)(iv, sel_registerName("initWithFrame:"), bounds);
+		iv = ((id (*)(id, SEL, CGRect))objc_msgSend)(iv, sel_registerName("initWithFrame:"), bounds);
 		if (iv != NULL) {
 			((void (*)(id, SEL, id))objc_msgSend)(iv, sel_registerName("setImage:"), wp_img);
 			/* UIViewContentModeScaleAspectFill = 2, FlexibleWidth|FlexibleHeight = 18 */
@@ -603,12 +600,12 @@ hk_poster_remote_view_did_load(id self, __unused SEL selector)
 			((void (*)(id, SEL, id))objc_msgSend)(cols, sel_registerName("addObject:"), (id)c1);
 			((void (*)(id, SEL, id))objc_msgSend)(cols, sel_registerName("addObject:"), (id)c2);
 			((void (*)(id, SEL, id))objc_msgSend)(cols, sel_registerName("addObject:"), (id)c3);
-			((void (*)(id, SEL, typeof(bounds)))objc_msgSend)(grad, sel_registerName("setFrame:"), bounds);
+			((void (*)(id, SEL, CGRect))objc_msgSend)(grad, sel_registerName("setFrame:"), bounds);
 			((void (*)(id, SEL, id))objc_msgSend)(grad, sel_registerName("setColors:"), cols);
-			((void (*)(id, SEL, struct { double x, y; }))objc_msgSend)(grad, sel_registerName("setStartPoint:"),
-			    (struct { double x, y; }){ 0.15, 0.0 });
-			((void (*)(id, SEL, struct { double x, y; }))objc_msgSend)(grad, sel_registerName("setEndPoint:"),
-			    (struct { double x, y; }){ 0.85, 1.0 });
+			((void (*)(id, SEL, CGPoint))objc_msgSend)(grad, sel_registerName("setStartPoint:"),
+			    CGPointMake(0.15, 0.0));
+			((void (*)(id, SEL, CGPoint))objc_msgSend)(grad, sel_registerName("setEndPoint:"),
+			    CGPointMake(0.85, 1.0));
 			((void (*)(id, SEL, id, unsigned))objc_msgSend)(layer, sel_registerName("insertSublayer:atIndex:"), grad, 0u);
 		}
 		if (c0) CGColorRelease(c0);
