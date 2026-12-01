@@ -706,8 +706,11 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	id _targetArch;                          /* MTLTargetDeviceArchitecture: see -targetDeviceArchitecture */
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	NSString *_name;
+	HakiosMetalBuffer *_zeroBuffer;          /* shared zeroed fallback buffer for optional unbound compute slots */
+	NSLock *_zeroBufferLock;
 }
 - (hakios_metal_device *)hakiosDevice;
+- (hakios_metal_buffer *)hakiosZeroBufferOfLength:(NSUInteger)minLength;
 @end
 
 @interface HakiosMetalBuffer : _MTLResource {
@@ -2802,6 +2805,7 @@ hm_bb_patch_iokit_legacy_abi(void)
 		_target.version = ((uint32_t)(abi_salt ^ (abi_salt >> 32))) | 1u;
 	}
 	_target.name = _targetName;
+	_zeroBufferLock = [[NSLock alloc] init];
 	hm_print("device: %s on IOAcceleratorES service %#x; the compiler is %s; feature profile 1 (Apple1..Apple4 and "
 		 "Common1..Common2, cache ABI %s); metal+boot args: \"%s\"; pipelines.%s is the precompiled pipeline library\n",
 		 [_name UTF8String], (unsigned)port,
@@ -2812,6 +2816,8 @@ hm_bb_patch_iokit_legacy_abi(void)
 
 - (void)dealloc
 {
+	[_zeroBuffer release];
+	[_zeroBufferLock release];
 	if (_gpu != NULL) {
 		hakios_metal_close(_gpu);
 	}
@@ -2824,6 +2830,29 @@ hm_bb_patch_iokit_legacy_abi(void)
 }
 
 - (hakios_metal_device *)hakiosDevice { return _gpu; }
+
+- (hakios_metal_buffer *)hakiosZeroBufferOfLength:(NSUInteger)minLength
+{
+	NSUInteger want = minLength < 4096 ? 4096 : ((minLength + 4095) & ~(NSUInteger)4095);
+	hakios_metal_buffer *buf;
+
+	[_zeroBufferLock lock];
+	if (_zeroBuffer == nil || [_zeroBuffer length] < want) {
+		HakiosMetalBuffer *nb = [[HakiosMetalBuffer alloc] initWithHakiosDevice:self length:want];
+		if (nb != nil) {
+			if ([nb contents] != NULL) {
+				memset([nb contents], 0, [nb length]);
+			}
+			[_zeroBuffer release];
+			_zeroBuffer = nb;
+		}
+	} else if ([_zeroBuffer contents] != NULL) {
+		memset([_zeroBuffer contents], 0, [_zeroBuffer length]);
+	}
+	buf = _zeroBuffer != nil ? [_zeroBuffer hakiosBuffer] : NULL;
+	[_zeroBufferLock unlock];
+	return buf;
+}
 
 _Static_assert(MTLGPUFamilyApple1 == 1001 && MTLGPUFamilyApple4 == 1004 &&
 	       MTLGPUFamilyCommon1 == 3001 && MTLGPUFamilyCommon2 == 3002,
@@ -4127,9 +4156,18 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 	usage &= ~(MTLTextureUsage)MTLTextureUsagePixelFormatView;
 	/* ShaderRead, ShaderWrite and RenderTarget (4) all go to hakios_metal_texture_new as Metal's bits: the layout is the
 	 * same linear one for all three, and the usage decides what a dispatch (write) or a draw (render target) may do to
-	 * the texture, each refused by name without its bit */
-	if (usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) {
-		return hm_refuse_texture([NSString stringWithFormat:@"usage %#lx has bits this plug-in does not know", (unsigned long)usage]);
+	 * the texture, each refused by name without its bit. Private high SPI bits (such as QuartzCore / Liquid Glass 0x10000
+	 * on iPadOS 26 offscreen group render targets) are masked off as -newTextureWithDescriptor:iosurface:plane: does. */
+	{
+		const MTLTextureUsage knownMask = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+		const MTLTextureUsage extraBits = usage & ~knownMask;
+
+		if (extraBits != 0) {
+			HM_ONCE("a texture was asked for with private usage bits %#lx (full usage %#lx); only shader read, shader write and "
+				"render target (%#lx) apply to this GPU's linear layout\n",
+				(unsigned long)extraBits, (unsigned long)[descriptor usage], (unsigned long)(usage & knownMask));
+			usage &= knownMask;
+		}
 	}
 	if (usage == MTLTextureUsageUnknown) {
 		/* Metal's pre-iOS 9 default, which lets a texture be used every way; here that is read and written by a
@@ -4372,10 +4410,7 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 		const uint8_t *bp = planeCount > 1 ? IOSurfaceGetBaseAddressOfPlane(surface, plane) : b0;
 		const size_t surfOff = (b0 != NULL && bp != NULL && bp >= b0) ? (size_t)(bp - b0) : 0;
 
-		if (texture == NULL && validPlane && (surfBpr % 64 != 0 || surfOff % 64 != 0) &&
-		    ([descriptor usage] == MTLTextureUsageUnknown ||
-		     ([descriptor usage] & ~MTLTextureUsagePixelFormatView & ~MTLTextureUsageShaderRead & ~MTLTextureUsageRenderTarget &
-		      ~MTLTextureUsageShaderWrite) == 0)) {
+		if (texture == NULL && validPlane && (surfBpr % 64 != 0 || surfOff % 64 != 0)) {
 			/* rows the GPU cannot take where they lie: a copy of them (-hakiosShadow:plane:), made again when the surface
 			 * changes. Write-back (-hakiosWriteBackShadow) runs ONLY when a pass or compute kernel actually writes it. */
 			const MTLTextureUsage writes = [descriptor usage] & MTLTextureUsageShaderWrite;
@@ -4530,7 +4565,7 @@ hm_refuse_sampler(NSString *why)
  * layout here starts on a page. */
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	MTLTextureUsage usage = [descriptor usage] & ~(MTLTextureUsage)MTLTextureUsagePixelFormatView;
+	MTLTextureUsage usage = [descriptor usage] & (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
 	const MTLTextureType type = [descriptor textureType];
 	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
 	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray ? (unsigned)[descriptor arrayLength] :
@@ -4681,6 +4716,16 @@ HM_REFUSES_OUT_LOUD
 	}
 	return MTLPurgeableStateNonVolatile;
 }
+
+- (BOOL)isComplete                               { return YES; }
+- (void)waitUntilComplete                        { }
+- (NSUInteger)protectionOptions                  { return 0; }
+- (BOOL)isPurgeable                              { return NO; }
+- (BOOL)doesAliasResource:(id)resource           { (void)resource; return NO; }
+- (BOOL)doesAliasAnyResources:(const id *)resources count:(NSUInteger)count { (void)resources; (void)count; return NO; }
+- (BOOL)doesAliasAllResources:(const id *)resources count:(NSUInteger)count { (void)resources; (void)count; return NO; }
+- (int)responsibleProcess                        { return 0; }
+- (void)setResponsibleProcess:(int)pid           { (void)pid; }
 
 /* A texture over the buffer's own bytes (hakios-metal: Texture::overBuffer), when the rows are ones the TP takes from
  * memory as they lie: a pitch and a start that are multiples of 64 bytes. Rows that are not -- QuartzCore's
@@ -7954,9 +7999,42 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 		hakios_metal_cb_refuse(cb, _refused);
 		return;
 	}
-	for (unsigned i = 0; i < _highest; i++) {
+	unsigned highestBuf = _highest;
+	for (unsigned i = 0; i < highestBuf; i++) {
 		buffers[i] = _buffers[i] != nil ? [_buffers[i] hakiosBuffer] : NULL;
 		offsets[i] = _offsets[i];
+	}
+	/* QuartzCore kernels on iPadOS 26 (e.g. compute_average_luma) declare conditional constant/device buffer slots
+	 * that they leave unbound when a feature flag is off. Substitute a shared zeroed device buffer for any unbound
+	 * buffer slot the kernel declares so optional slots read zeros and discard dummy writes instead of failing. */
+	{
+		hakios_metal_kernel *kern = [_pipeline hakiosKernel];
+		const unsigned rcount = hakios_metal_kernel_resource_count(kern);
+		HakiosMetalDevice *hdev = (HakiosMetalDevice *)[self device];
+
+		for (unsigned r = 0; r < rcount; r++) {
+			unsigned rkind = 0, ridx = 0, rsize = 0;
+
+			if (hakios_metal_kernel_resource(kern, r, &rkind, &ridx, &rsize) != 0) {
+				continue;
+			}
+			if ((rkind == HAKIOS_METAL_RESOURCE_CONSTANT_BUFFER || rkind == HAKIOS_METAL_RESOURCE_DEVICE_BUFFER) &&
+			    ridx < HM_MAX_BUFFERS && (ridx >= highestBuf || buffers[ridx] == NULL)) {
+				hakios_metal_buffer *zbuf = [hdev hakiosZeroBufferOfLength:rsize > 4096 ? rsize : 4096];
+
+				if (zbuf != NULL) {
+					while (highestBuf <= ridx) {
+						buffers[highestBuf] = NULL;
+						offsets[highestBuf] = 0;
+						highestBuf++;
+					}
+					buffers[ridx] = zbuf;
+					offsets[ridx] = 0;
+					HM_ONCE("a compute dispatch of %s left buffer %u (%u bytes) unbound; a shared zeroed fallback buffer is bound\n",
+						hakios_metal_kernel_name(kern), ridx, rsize);
+				}
+			}
+		}
 	}
 	for (unsigned i = 0; i < _highestTexture; i++) {
 		textures[i] = _textures[i] != nil ? [_textures[i] hakiosTexture] : NULL;
@@ -7976,11 +8054,11 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 		return;
 	}
 	if (args != nil ? hakios_metal_cb_dispatch_indirect(cb, [_pipeline hakiosKernel], [(HakiosMetalBuffer *)args hakiosBuffer], (uint64_t)offset, t,
-							    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler) != 0
-			: hakios_metal_cb_dispatch2(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, _highest, textures, _highestTexture,
+							    buffers, offsets, highestBuf, textures, _highestTexture, samplers, _highestSampler) != 0
+			: hakios_metal_cb_dispatch2(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, highestBuf, textures, _highestTexture,
 						    samplers, _highestSampler) != 0) {
 		hm_print("refused: a dispatch of %s over %ux%ux%u groups of %ux%ux%u with %u buffer, %u texture and %u sampler slots: %s\n",
-			 hakios_metal_kernel_name([_pipeline hakiosKernel]), g[0], g[1], g[2], t[0], t[1], t[2], _highest, _highestTexture,
+			 hakios_metal_kernel_name([_pipeline hakiosKernel]), g[0], g[1], g[2], t[0], t[1], t[2], highestBuf, _highestTexture,
 			 _highestSampler, hakios_metal_error());
 		hakios_metal_cb_refuse(cb, hakios_metal_error());
 	}
@@ -8143,13 +8221,16 @@ hm_spec_off(void)
 - (void)hakiosKeepFragment:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count
 {
 	_specBinding = -1;
-	_specSync = [air length] >= 65536;
-	if (hm_spec_off() || (!_specSync && hakios_metal_program_stage_words(_program, 1) < 4096)) return;
+	/* Never block CARenderServer's frame thread synchronously for 1.2 s while compiling an uncached uber-shader
+	 * variant; compile asynchronously on a dedicated serial queue (unless metal_spec_sync=1 is explicitly set) and
+	 * persist the compiled stage to /private/var/db/hakios-metal-cache so subsequent boots hit disk in <1 ms. */
+	_specSync = [air length] >= 65536 && hm_metal_arg_bool("metal_spec_sync", NO);
+	if (hm_spec_off() || ([air length] < 65536 && hakios_metal_program_stage_words(_program, 1) < 2048)) return;
 	for (unsigned i = 0; i < hakios_metal_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
 		if (hakios_metal_program_resource(_program, 1, i, &kind, &index, &size) == 0 && kind == HAKIOS_METAL_RESOURCE_CONSTANT_BUFFER &&
-		    size != 0 && size <= 256 && (_specBinding < 0 || (unsigned)index < (unsigned)_specBinding)) {
+		    size != 0 && size <= 1024 && (_specBinding < 0 || (unsigned)index < (unsigned)_specBinding)) {
 			_specBinding = (int)index;
 			_specLength = size;
 		}
@@ -8229,13 +8310,14 @@ hm_spec_off(void)
 		dispatch_once(&once, ^{
 			compiling = dispatch_queue_create("hakios.metal.specialise", DISPATCH_QUEUE_SERIAL);
 		});
+		NSData *keyCopy = [key copy];
 		[self retain];
 		dispatch_async(compiling, ^{
 			struct timespec t0, t1;
 
 			clock_gettime(CLOCK_MONOTONIC, &t0);
 			hakios_metal_program *p = hakios_metal_program_specialize(_program, [_fsAir bytes], [_fsAir length], _fsConstants, _fsConstantCount,
-										 (unsigned)_specBinding, [key bytes], [key length]);
+										 (unsigned)_specBinding, [keyCopy bytes], [keyCopy length]);
 			clock_gettime(CLOCK_MONOTONIC, &t1);
 			if (p == NULL) {
 				hm_print("specialise: %s for its buffer %d: %s; its own program goes on\n", hakios_metal_program_name(_program), _specBinding,
@@ -8246,8 +8328,9 @@ hm_spec_off(void)
 					 (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
 			}
 			@synchronized(self) {
-				if (p != NULL) [_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
+				if (p != NULL) [_specialised setObject:[NSValue valueWithPointer:p] forKey:keyCopy];
 			}
+			[keyCopy release];
 			[self release];
 		});
 	}

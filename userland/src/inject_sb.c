@@ -3327,6 +3327,81 @@ hk_start_wake_commit_watch(void)
 }
 
 static void
+hk_probe_control_center(void)
+{
+	static const char *const cc_classes[] = {
+		"SBControlCenterController",
+		"CCUIMainViewController",
+		"CCUIModuleInstanceManager",
+		"CCSModuleRepository",
+		"CCSModuleSettingsProvider",
+	};
+
+	for (size_t i = 0; i < sizeof(cc_classes) / sizeof(cc_classes[0]); i++) {
+		Class cls = objc_getClass(cc_classes[i]);
+		if (cls == NULL) {
+			say("hakios: cc-probe: %s -> nil\n", cc_classes[i]);
+			continue;
+		}
+		id inst = NULL;
+		if (class_getClassMethod(cls, sel_registerName("sharedInstanceIfExists"))) {
+			inst = SEND(id, cls, "sharedInstanceIfExists");
+		} else if (class_getClassMethod(cls, sel_registerName("sharedInstance"))) {
+			inst = SEND(id, cls, "sharedInstance");
+		} else if (class_getClassMethod(cls, sel_registerName("sharedProvider"))) {
+			inst = SEND(id, cls, "sharedProvider");
+		}
+		unsigned mcnt = 0;
+		Method *mlist = class_copyMethodList(cls, &mcnt);
+		char buf[512] = "";
+		for (unsigned m = 0; m < mcnt && strlen(buf) < 420; m++) {
+			const char *mn = sel_getName(method_getName(mlist[m]));
+			if (strstr(mn, "module") || strstr(mn, "Module") || strstr(mn, "default") ||
+			    strstr(mn, "Default") || strstr(mn, "reset") || strstr(mn, "Reset") ||
+			    strstr(mn, "migrat") || strstr(mn, "Migrat") || strstr(mn, "control") ||
+			    strstr(mn, "Control") || strstr(mn, "layout") || strstr(mn, "Layout") ||
+			    strstr(mn, "page") || strstr(mn, "Page")) {
+				strlcat(buf, buf[0] ? ", " : "", sizeof(buf));
+				strlcat(buf, mn, sizeof(buf));
+			}
+		}
+		free(mlist);
+		say("hakios: cc-probe: %s inst=%p methods=[%s]\n", cc_classes[i], (void *)inst, buf);
+		if (inst != NULL && strcmp(cc_classes[i], "CCSModuleSettingsProvider") == 0) {
+			if (RESPONDS(inst, "orderedFixedModuleIdentifiers")) {
+				id fixed = SEND(id, inst, "orderedFixedModuleIdentifiers");
+				say("hakios: cc-probe: orderedFixedModuleIdentifiers=%s\n", text_of(SEND(id, fixed, "description")));
+			}
+			if (RESPONDS(inst, "orderedUserEnabledModuleIdentifiers")) {
+				id usr = SEND(id, inst, "orderedUserEnabledModuleIdentifiers");
+				say("hakios: cc-probe: orderedUserEnabledModuleIdentifiers=%s\n", text_of(SEND(id, usr, "description")));
+			}
+		}
+		if (inst != NULL && strcmp(cc_classes[i], "SBControlCenterController") == 0 &&
+		    RESPONDS(inst, "_controlCenterViewController")) {
+			id mvc = SEND(id, inst, "_controlCenterViewController");
+			if (mvc != NULL) {
+				unsigned vcnt = 0;
+				Method *vlist = class_copyMethodList(object_getClass(mvc), &vcnt);
+				char vbuf[512] = "";
+				for (unsigned m = 0; m < vcnt && strlen(vbuf) < 420; m++) {
+					const char *mn = sel_getName(method_getName(vlist[m]));
+					if (strstr(mn, "module") || strstr(mn, "Module") || strstr(mn, "default") ||
+					    strstr(mn, "Default") || strstr(mn, "reset") || strstr(mn, "Reset") ||
+					    strstr(mn, "page") || strstr(mn, "Page") || strstr(mn, "icon") || strstr(mn, "Icon") ||
+					    strstr(mn, "folder") || strstr(mn, "Folder")) {
+						strlcat(vbuf, vbuf[0] ? ", " : "", sizeof(vbuf));
+						strlcat(vbuf, mn, sizeof(vbuf));
+					}
+				}
+				free(vlist);
+				say("hakios: cc-probe: mvc=%s(%p) methods=[%s]\n", object_getClassName(mvc), (void *)mvc, vbuf);
+			}
+		}
+	}
+}
+
+static void
 hakios_runtime_once_fn(void)
 {
 	int unlock_tok = 0, layers_tok = 0, switcher_tok = 0;
@@ -3342,6 +3417,9 @@ hakios_runtime_once_fn(void)
 		plain_vibrancy();
 		ui_lite();
 		hk_start_wake_commit_watch();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			hk_probe_control_center();
+		});
 	});
 	wallpaper_cache();
 	wallpaper_freeze();

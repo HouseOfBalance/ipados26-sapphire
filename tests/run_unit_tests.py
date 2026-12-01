@@ -1303,6 +1303,8 @@ class TestRootfsTweaksAndCryptex(unittest.TestCase):
         self.assertIn('hakios_metal_cb_wait_scheduled', hm_ca)
         self.assertIn('hakios_metal_texture_replace_cow', hm_ca)
         self.assertIn('hakios_metal_texture_new_iosurface_plane', hm_ca)
+        self.assertIn('hakiosZeroBufferOfLength', hm_ca)
+        self.assertIn('a texture was asked for with private usage bits', hm_ca)
 
         with open(os.path.join(REPO_ROOT, 'hakios-metal', 'src', 'texture.cpp'), 'r', encoding='utf-8') as f:
             tex_cpp = f.read()
