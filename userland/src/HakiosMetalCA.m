@@ -2475,78 +2475,95 @@ hm_make_target_device_arch(uint32_t sub, uint32_t ver)
 }
 
 /*
- * Boot #22 (diagnostic, backboardd only): what the window server's touch side is made of. Boot #21 showed hardware
- * button events reaching SpringBoard (UIPressesEvent) and no touch ever, while the kernel queue drains. The classes
- * that route a digitizer event (names with BK and Touch / HitTest / Delivery / Digitizer / DirectTouch / Display) are
- * listed 25 s after the device is first asked for: their instance and class methods and instance variables, and
- * whether a class has any live objects is not knowable here, so the names are what the next boot hooks.
+ * Boot #23 (diagnostic, backboardd only): hook BKHIDDirectTouchEventProcessor (and any BK*DirectTouch* /
+ * BK*TouchDelivery* processor) handleEvent:from: / processEvent:sender:dispatcher: methods + log BKTouchContact
+ * creation/destinations so we see whether backboardd's touch processor receives SweetHIDTouch digitizer events,
+ * what coordinates/displayUUID/hitTest destinations it resolves, and where taps are dropped.
  */
+static _Atomic uint32_t g_bb_touch_log_cnt;
+static int g_bb_null_fd = -1;
+
 static void
-hm_bb_dump_touch_classes(void)
+hm_bb_log(const char *fmt, ...)
 {
-	static const char *const words[] = { "Touch", "HitTest", "Delivery", "Digitizer", "DirectTouch", "HIDEventDeliver", "DisplayLayout", NULL };
-	unsigned total = 0, lines = 0;
-	Class *all = objc_copyClassList(&total);
-	int null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+	char buf[512];
+	va_list ap;
+	int n;
 
-	hm_print("bbdump: start (total=%u classes)\n", total);
-	if (null_fd >= 0) {
-		char hdr[128];
-		int hn = snprintf(hdr, sizeof(hdr), "bbdump: start (total=%u classes)\n", total);
-		(void)!write(null_fd, hdr, (size_t)hn);
+	if (g_bb_null_fd < 0) {
+		g_bb_null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
 	}
-	for (unsigned i = 0; i < total && lines < 500; i++) {
+	if (g_bb_null_fd < 0) return;
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n > 0) {
+		if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+		(void)!write(g_bb_null_fd, buf, (size_t)n);
+	}
+}
+
+static long (*orig_bb_process_event)(id self, SEL sel, void **eventPtr, id sender, id dispatcher);
+static long
+hk_bb_process_event(id self, SEL sel, void **eventPtr, id sender, id dispatcher)
+{
+	long rc = orig_bb_process_event ? orig_bb_process_event(self, sel, eventPtr, sender, dispatcher) : 0;
+	uint32_t seq = atomic_fetch_add_explicit(&g_bb_touch_log_cnt, 1, memory_order_relaxed);
+	if (seq < 40) {
+		const char *sname = sender ? object_getClassName(sender) : "nil";
+		id duuid = (sender && class_respondsToSelector(object_getClass(sender), sel_registerName("displayUUID"))) ?
+		    ((id (*)(id, SEL))objc_msgSend)(sender, sel_registerName("displayUUID")) : nil;
+		const char *du = duuid ? ((const char *(*)(id, SEL))objc_msgSend)(duuid, sel_registerName("UTF8String")) : "nil";
+		hm_bb_log("bbtouch #%u: %s %s rc=%ld sender=%s displayUUID=%s\n",
+		    seq + 1, object_getClassName(self), sel_getName(sel), rc, sname, du ? du : "nil");
+	}
+	return rc;
+}
+
+static id (*orig_bk_contact_init)(id self, SEL sel);
+static _Atomic uint32_t g_bb_contact_cnt;
+static id
+hk_bk_contact_init(id self, SEL sel)
+{
+	id obj = orig_bk_contact_init ? orig_bk_contact_init(self, sel) : self;
+	uint32_t seq = atomic_fetch_add_explicit(&g_bb_contact_cnt, 1, memory_order_relaxed);
+	if (seq < 20) {
+		hm_bb_log("bbcontact #%u: BKTouchContact init -> %p\n", seq + 1, (void *)obj);
+	}
+	return obj;
+}
+
+static void
+hm_bb_install_touch_hooks(void)
+{
+	unsigned total = 0;
+	Class *all = objc_copyClassList(&total);
+	SEL proc_sel = sel_registerName("processEvent:sender:dispatcher:");
+	unsigned hooked = 0;
+
+	for (unsigned i = 0; i < total; i++) {
 		const char *name = class_getName(all[i]);
-		BOOL hit = NO;
-
 		if (name == NULL || name[0] != 'B' || name[1] != 'K') continue;
-		for (unsigned w = 0; words[w] != NULL; w++) {
-			if (strstr(name, words[w]) != NULL) { hit = YES; break; }
-		}
-		if (!hit) continue;
-		if (null_fd >= 0) {
-			char buf[256];
-			int bn = snprintf(buf, sizeof(buf), "bbdump: class %s\n", name);
-			(void)!write(null_fd, buf, (size_t)bn);
-		}
-		lines++;
-		for (int meta = 0; meta < 2 && lines < 500; meta++) {
-			unsigned count = 0;
-			Method *m = class_copyMethodList(meta ? object_getClass(all[i]) : all[i], &count);
-
-			for (unsigned k = 0; k < count && lines < 500; k++) {
-				if (null_fd >= 0) {
-					char buf[256];
-					int bn = snprintf(buf, sizeof(buf), "bbdump:   %c%s %s\n", meta ? '+' : '-', name, sel_getName(method_getName(m[k])));
-					(void)!write(null_fd, buf, (size_t)bn);
-				}
-				lines++;
-			}
-			free(m);
-		}
-		{
-			unsigned count = 0;
-			Ivar *iv = class_copyIvarList(all[i], &count);
-
-			for (unsigned k = 0; k < count && lines < 500; k++) {
-				const char *t = ivar_getTypeEncoding(iv[k]);
-				if (null_fd >= 0) {
-					char buf[256];
-					int bn = snprintf(buf, sizeof(buf), "bbdump:   ivar %s.%s %s\n", name, ivar_getName(iv[k]), t != NULL ? t : "?");
-					(void)!write(null_fd, buf, (size_t)bn);
-				}
-				lines++;
-			}
-			free(iv);
+		if (strstr(name, "Touch") == NULL && strstr(name, "Digitizer") == NULL) continue;
+		Method m = class_getInstanceMethod(all[i], proc_sel);
+		if (m != NULL && strstr(name, "DirectTouch") != NULL && orig_bb_process_event == NULL) {
+			orig_bb_process_event = (long (*)(id, SEL, void **, id, id))method_setImplementation(m, (IMP)hk_bb_process_event);
+			hm_bb_log("bbhook: hooked -[%s processEvent:sender:dispatcher:]\n", name);
+			hooked++;
+		} else if (m != NULL) {
+			hm_bb_log("bbhook: found processor -[%s processEvent:sender:dispatcher:]\n", name);
 		}
 	}
 	free(all);
-	if (null_fd >= 0) {
-		char buf[128];
-		int bn = snprintf(buf, sizeof(buf), "bbdump: done (%u lines)\n", lines);
-		(void)!write(null_fd, buf, (size_t)bn);
-		close(null_fd);
+
+	Class ccls = objc_getClass("BKTouchContact");
+	Method cm = ccls ? class_getInstanceMethod(ccls, sel_registerName("init")) : NULL;
+	if (cm != NULL && orig_bk_contact_init == NULL) {
+		orig_bk_contact_init = (id (*)(id, SEL))method_setImplementation(cm, (IMP)hk_bk_contact_init);
+		hm_bb_log("bbhook: hooked -[BKTouchContact init]\n");
+		hooked++;
 	}
+	hm_bb_log("bbhook: done (hooked=%u)\n", hooked);
 }
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
@@ -2581,9 +2598,9 @@ hm_bb_dump_touch_classes(void)
 					(void)dlopen("/redwood/lib/SapphireBrightness.dylib", RTLD_NOW);
 				}
 				if (access("/var/tmp/no-bbdump", F_OK) != 0) {
-					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC),
+					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC),
 					    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-						hm_bb_dump_touch_classes();
+						hm_bb_install_touch_hooks();
 					});
 				}
 			});
