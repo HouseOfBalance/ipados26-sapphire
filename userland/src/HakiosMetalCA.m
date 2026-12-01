@@ -99,6 +99,7 @@
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <libkern/OSCacheControl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2628,6 +2629,68 @@ hk_bk_contact_init(id self, SEL sel)
 	return obj;
 }
 
+static char bb_patch_status[192];
+
+/*
+ * (hakios) iPadOS 26.1 IOKit DSC _IOHIDEventQueueDequeueCopy calls
+ * IOHIDEventCreateWithBytesInternal (w3=0, expects 160B Current digitizer structs
+ * and per-child 28B queue headers), whereas our XNU kernel emits 104B Legacy
+ * structs packed after one 28B header. Changing the first insn of
+ * IOHIDEventCreateWithBytesInternal from `mov w3, #0` (0x52800003) to
+ * `mov w3, #1` (0x52800023) switches backboardd's kernel queue dequeue path to
+ * Apple's built-in Legacy->Current converter.
+ */
+static void
+hm_bb_patch_iokit_legacy_abi(void)
+{
+	static dispatch_once_t patch_once;
+	dispatch_once(&patch_once, ^{
+		void *sym = dlsym(RTLD_DEFAULT, "IOHIDEventCreateWithBytesInternal");
+		if (sym == NULL) {
+			snprintf(bb_patch_status, sizeof(bb_patch_status),
+			    "bbpatch: dlsym(IOHIDEventCreateWithBytesInternal) == NULL");
+			hm_bb_log("%s\n", bb_patch_status);
+			return;
+		}
+		volatile uint32_t *fn = (volatile uint32_t *)sym;
+		uint32_t w0 = fn[0];
+		uint32_t w1 = fn[1];
+		if (w0 == 0x52800023u) {
+			snprintf(bb_patch_status, sizeof(bb_patch_status),
+			    "bbpatch: IOHIDEventCreateWithBytesInternal %p already patched (%08x %08x)",
+			    sym, w0, w1);
+			hm_bb_log("%s\n", bb_patch_status);
+			return;
+		}
+		if (w0 != 0x52800003u || (w1 & 0xfc000000u) != 0x14000000u) {
+			snprintf(bb_patch_status, sizeof(bb_patch_status),
+			    "bbpatch: unexpected insns at %p: %08x %08x (skip)",
+			    sym, w0, w1);
+			hm_bb_log("%s\n", bb_patch_status);
+			return;
+		}
+		vm_address_t page = (vm_address_t)sym & ~(vm_address_t)(vm_page_size - 1);
+		kern_return_t kr_rw = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+		if (kr_rw != KERN_SUCCESS) {
+			snprintf(bb_patch_status, sizeof(bb_patch_status),
+			    "bbpatch: vm_protect(RW|COPY) failed kr=%d page=%#lx fn=%p",
+			    kr_rw, (unsigned long)page, sym);
+			hm_bb_log("%s\n", bb_patch_status);
+			return;
+		}
+		fn[0] = 0x52800023u;
+		kern_return_t kr_rx = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+		    VM_PROT_READ | VM_PROT_EXECUTE);
+		sys_icache_invalidate((void *)sym, 4);
+		uint32_t after = fn[0];
+		snprintf(bb_patch_status, sizeof(bb_patch_status),
+		    "bbpatch: IOHIDEventCreateWithBytesInternal %p: %08x -> %08x (w1=%08x kr_rx=%d)",
+		    sym, w0, after, w1, kr_rx);
+		hm_bb_log("%s\n", bb_patch_status);
+	});
+}
+
 static void
 hm_bb_install_touch_hooks(void)
 {
@@ -2661,6 +2724,9 @@ hm_bb_install_touch_hooks(void)
 	hm_bb_dump_class("BKHIDDirectTouchEventProcessor", 80);
 	hm_bb_dump_class("BKIOHIDService", 80);
 	hm_bb_dump_class("BKSMutableHIDEventSenderDescriptor", 40);
+	if (bb_patch_status[0] != '\0') {
+		hm_bb_log("%s\n", bb_patch_status);
+	}
 	hm_bb_log("bbhook: done (hooked=%u)\n", hooked);
 }
 
@@ -2691,6 +2757,9 @@ hm_bb_install_touch_hooks(void)
 		if (name != NULL && strcmp(name, "backboardd") == 0) {
 			static dispatch_once_t bl_once;
 			dispatch_once(&bl_once, ^{
+				if (access("/var/tmp/no-bbpatch", F_OK) != 0) {
+					hm_bb_patch_iokit_legacy_abi();
+				}
 				if (access("/var/tmp/no-brightness-bridge", F_OK) != 0 &&
 				    access("/redwood/lib/SapphireBrightness.dylib", R_OK) == 0) {
 					(void)dlopen("/redwood/lib/SapphireBrightness.dylib", RTLD_NOW);
