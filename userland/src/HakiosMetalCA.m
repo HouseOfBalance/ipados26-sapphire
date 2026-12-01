@@ -2474,6 +2474,57 @@ hm_make_target_device_arch(uint32_t sub, uint32_t ver)
 	return arch;
 }
 
+/*
+ * Boot #22 (diagnostic, backboardd only): what the window server's touch side is made of. Boot #21 showed hardware
+ * button events reaching SpringBoard (UIPressesEvent) and no touch ever, while the kernel queue drains. The classes
+ * that route a digitizer event (names with BK and Touch / HitTest / Delivery / Digitizer / DirectTouch / Display) are
+ * listed 25 s after the device is first asked for: their instance and class methods and instance variables, and
+ * whether a class has any live objects is not knowable here, so the names are what the next boot hooks.
+ */
+static void
+hm_bb_dump_touch_classes(void)
+{
+	static const char *const words[] = { "Touch", "HitTest", "Delivery", "Digitizer", "DirectTouch", "HIDEventDeliver", "DisplayLayout", NULL };
+	unsigned total = 0, lines = 0;
+	Class *all = objc_copyClassList(&total);
+
+	for (unsigned i = 0; i < total && lines < 900; i++) {
+		const char *name = class_getName(all[i]);
+		BOOL hit = NO;
+
+		if (name == NULL || name[0] != 'B' || name[1] != 'K') continue;
+		for (unsigned w = 0; words[w] != NULL; w++) {
+			if (strstr(name, words[w]) != NULL) { hit = YES; break; }
+		}
+		if (!hit) continue;
+		hm_print("bbdump: class %s\n", name);
+		lines++;
+		for (int meta = 0; meta < 2 && lines < 900; meta++) {
+			unsigned count = 0;
+			Method *m = class_copyMethodList(meta ? object_getClass(all[i]) : all[i], &count);
+
+			for (unsigned k = 0; k < count && lines < 900; k++) {
+				hm_print("bbdump:   %c%s %s\n", meta ? '+' : '-', name, sel_getName(method_getName(m[k])));
+				lines++;
+			}
+			free(m);
+		}
+		{
+			unsigned count = 0;
+			Ivar *iv = class_copyIvarList(all[i], &count);
+
+			for (unsigned k = 0; k < count && lines < 900; k++) {
+				const char *t = ivar_getTypeEncoding(iv[k]);
+				hm_print("bbdump:   ivar %s.%s %s\n", name, ivar_getName(iv[k]), t != NULL ? t : "?");
+				lines++;
+			}
+			free(iv);
+		}
+	}
+	free(all);
+	hm_print("bbdump: done (%u lines)\n", lines);
+}
+
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	/* (hakios) only allowed processes are shown the device: others find pipeline libraries made for Apple's GPUs
@@ -2504,6 +2555,12 @@ hm_make_target_device_arch(uint32_t sub, uint32_t ver)
 				if (access("/var/tmp/no-brightness-bridge", F_OK) != 0 &&
 				    access("/redwood/lib/SapphireBrightness.dylib", R_OK) == 0) {
 					(void)dlopen("/redwood/lib/SapphireBrightness.dylib", RTLD_NOW);
+				}
+				if (access("/var/tmp/no-bbdump", F_OK) != 0) {
+					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC),
+					    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+						hm_bb_dump_touch_classes();
+					});
 				}
 			});
 		}
