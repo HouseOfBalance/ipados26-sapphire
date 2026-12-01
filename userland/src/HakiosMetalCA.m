@@ -2480,7 +2480,7 @@ hm_make_target_device_arch(uint32_t sub, uint32_t ver)
  * creation/destinations so we see whether backboardd's touch processor receives SweetHIDTouch digitizer events,
  * what coordinates/displayUUID/hitTest destinations it resolves, and where taps are dropped.
  */
-static _Atomic uint32_t g_bb_touch_log_cnt;
+static uint32_t g_bb_touch_log_cnt;
 static int g_bb_null_fd = -1;
 
 static void
@@ -2508,7 +2508,7 @@ static long
 hk_bb_process_event(id self, SEL sel, void **eventPtr, id sender, id dispatcher)
 {
 	long rc = orig_bb_process_event ? orig_bb_process_event(self, sel, eventPtr, sender, dispatcher) : 0;
-	uint32_t seq = atomic_fetch_add_explicit(&g_bb_touch_log_cnt, 1, memory_order_relaxed);
+	uint32_t seq = __atomic_fetch_add(&g_bb_touch_log_cnt, 1, __ATOMIC_RELAXED);
 	if (seq < 40) {
 		const char *sname = sender ? object_getClassName(sender) : "nil";
 		id duuid = (sender && class_respondsToSelector(object_getClass(sender), sel_registerName("displayUUID"))) ?
@@ -2521,12 +2521,12 @@ hk_bb_process_event(id self, SEL sel, void **eventPtr, id sender, id dispatcher)
 }
 
 static id (*orig_bk_contact_init)(id self, SEL sel);
-static _Atomic uint32_t g_bb_contact_cnt;
+static uint32_t g_bb_contact_cnt;
 static id
 hk_bk_contact_init(id self, SEL sel)
 {
 	id obj = orig_bk_contact_init ? orig_bk_contact_init(self, sel) : self;
-	uint32_t seq = atomic_fetch_add_explicit(&g_bb_contact_cnt, 1, memory_order_relaxed);
+	uint32_t seq = __atomic_fetch_add(&g_bb_contact_cnt, 1, __ATOMIC_RELAXED);
 	if (seq < 20) {
 		hm_bb_log("bbcontact #%u: BKTouchContact init -> %p\n", seq + 1, (void *)obj);
 	}
