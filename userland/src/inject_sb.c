@@ -63,6 +63,40 @@
 /* where what is said goes: the standard error, which is the console's for SpringBoard (an application's is nowhere) */
 static int say_fd = 2;
 
+/*
+ * Boot #19 lost every SpringBoard line 15 s after the ctor while the process lived on (SMP sample 1 has its main
+ * thread in the run loop): something took fd 2 away. Two more sinks that nothing else holds:
+ *   say_null  a /dev/null opened here, moved above fd 200. A write to it is teed by the kernel (bsd/dev/mem.c,
+ *             sweet_null_tee) into the console as "|SpringBoard| text", the way backboardd's lines arrive.
+ *   say_file  /private/var/tmp/sb_diag.log, appended (pull it with tools/ipados26-pull-files.sh).
+ * Both are opened once, lazily, and kept above the descriptors a process opens in the ordinary way.
+ */
+static int say_null = -1, say_file = -1;
+static pthread_once_t say_once = PTHREAD_ONCE_INIT;
+
+static int
+say_high_fd(int fd)
+{
+	int high;
+
+	if (fd < 0) {
+		return -1;
+	}
+	high = fcntl(fd, F_DUPFD_CLOEXEC, 200);
+	if (high >= 0) {
+		close(fd);
+		return high;
+	}
+	return fd;
+}
+
+static void
+say_open_sinks(void)
+{
+	say_null = say_high_fd(open("/dev/null", O_WRONLY | O_CLOEXEC));
+	say_file = say_high_fd(open("/private/var/tmp/sb_diag.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644));
+}
+
 static void
 say(const char *format, ...)
 {
@@ -73,12 +107,22 @@ say(const char *format, ...)
 	va_start(ap, format);
 	n = vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
+	if (n < 0) {
+		return;
+	}
 	if (n > (int)sizeof(line) - 1) {
 		n = sizeof(line) - 1;
 	}
 	if (write(say_fd, line, (size_t)n) < 0 && say_fd != 2) {
 		say_fd = 2;
 		(void)write(2, line, (size_t)n);
+	}
+	pthread_once(&say_once, say_open_sinks);
+	if (say_null >= 0) {
+		(void)write(say_null, line, (size_t)n);
+	}
+	if (say_file >= 0) {
+		(void)write(say_file, line, (size_t)n);
 	}
 }
 
@@ -1256,11 +1300,39 @@ lock_long_press(id self, SEL selector, id recognizer)
 
 static void (*original_app_send_event)(id self, SEL selector, id event);
 static _Atomic uint32_t g_touch_diag_logged;
+static _Atomic uint64_t g_gr_until_ns;          /* gesture states are logged until this time: a touch just came in */
+static _Atomic uint32_t g_gr_logged;
+static void (*original_gr_set_state)(id self, SEL selector, long state);
+static uint64_t hakios_mono_ns(void);
+
+/*
+ * Boot #20: what the gesture recognizers do with a touch. A state of Began (1), Ended/Recognized (3), Cancelled (4)
+ * or Failed (5) is logged, with the view, for 3 s after each touch that reaches -[UIApplication sendEvent:], 300
+ * lines at most. A tap on an icon that arrives (TOUCH lines) but whose recognizer only ever fails is not an input
+ * problem; no GR lines after a TOUCH means no recognizer saw it.
+ */
+static void
+hk_gr_set_state(id self, SEL selector, long state)
+{
+	if ((state == 1 || state == 3 || state == 4 || state == 5) &&
+	    hakios_mono_ns() < atomic_load_explicit(&g_gr_until_ns, memory_order_relaxed) &&
+	    atomic_fetch_add_explicit(&g_gr_logged, 1, memory_order_relaxed) < 300) {
+		id vw = RESPONDS(self, "view") ? SEND(id, self, "view") : NULL;
+
+		say("hakios: GR %s state=%ld view=%s\n", object_getClassName(self), state, vw ? object_getClassName(vw) : "nil");
+	}
+	if (original_gr_set_state != NULL) {
+		original_gr_set_state(self, selector, state);
+	}
+}
 
 static void
 hk_app_send_event(id self, SEL selector, id event)
 {
-	if (event != NULL && atomic_load_explicit(&g_touch_diag_logged, memory_order_relaxed) < 32) {
+	if (event != NULL && RESPONDS(event, "type") && SEND(long, event, "type") == 0) {
+		atomic_store_explicit(&g_gr_until_ns, hakios_mono_ns() + 3ULL * NSEC_PER_SEC, memory_order_relaxed);
+	}
+	if (event != NULL && atomic_load_explicit(&g_touch_diag_logged, memory_order_relaxed) < 64) {
 		long etype = RESPONDS(event, "type") ? SEND(long, event, "type") : -1;
 		if (etype == 0 && RESPONDS(event, "allTouches")) {
 			id all = SEND(id, event, "allTouches");
@@ -1272,7 +1344,13 @@ hk_app_send_event(id self, SEL selector, id event)
 				/* Log Began (0), Ended (3), Cancelled (4) */
 				if (phase == 0 || phase == 3 || phase == 4) {
 					uint32_t seq = atomic_fetch_add_explicit(&g_touch_diag_logged, 1, memory_order_relaxed);
-					if (seq < 32) {
+					if (seq < 64) {
+						/* latency of the event: system uptime now minus its timestamp (seconds); clk: the offset
+						 * between continuous and absolute time (ticks), the timestamp-clock hypothesis */
+						id pi = SEND(id, objc_getClass("NSProcessInfo"), "processInfo");
+						double ts = RESPONDS(event, "timestamp") ? SEND(double, event, "timestamp") : -1.0;
+						double up = pi != NULL ? SEND(double, pi, "systemUptime") : -1.0;
+						long long clk = (long long)(mach_continuous_time() - mach_absolute_time());
 						id win = RESPONDS(t, "window") ? SEND(id, t, "window") : NULL;
 						id vw = RESPONDS(t, "view") ? SEND(id, t, "view") : NULL;
 						unsigned long taps = RESPONDS(t, "tapCount") ? SEND(unsigned long, t, "tapCount") : 0;
@@ -1285,8 +1363,8 @@ hk_app_send_event(id self, SEL selector, id event)
 						id grs = RESPONDS(t, "gestureRecognizers") ? SEND(id, t, "gestureRecognizers") : NULL;
 						unsigned long ngr = (grs != NULL && RESPONDS(grs, "count")) ? SEND(unsigned long, grs, "count") : 0;
 						id gr0 = (ngr > 0) ? ((id (*)(id, SEL, unsigned long))objc_msgSend)(grs, sel_registerName("objectAtIndex:"), 0) : NULL;
-						say("hakios: TOUCH #%u phase=%ld taps=%lu n=%lu loc=(%.1f,%.1f) win=%s(lvl=%.1f,uie=%d) view=%s grs=%lu(%s)\n",
-						    seq + 1, phase, taps, cnt, pt.x, pt.y,
+						say("hakios: TOUCH #%u phase=%ld taps=%lu n=%lu loc=(%.1f,%.1f) lat=%.3f clk=%lld win=%s(lvl=%.1f,uie=%d) view=%s grs=%lu(%s)\n",
+						    seq + 1, phase, taps, cnt, pt.x, pt.y, up - ts, clk,
 						    win ? object_getClassName(win) : "nil", wlvl, wuie ? 1 : 0,
 						    vw ? object_getClassName(vw) : "nil",
 						    ngr, gr0 ? object_getClassName(gr0) : "-");
@@ -2881,13 +2959,18 @@ startup_stall_watch(void *argument)
 {
 	thread_t mthread = (thread_t)(uintptr_t)argument;
 
-	for (unsigned step = 1; step <= 4; step++) {
-		sleep(15);
+	/* a line every 10 s for 3 minutes, from this thread, whatever the main queue does: it says which sinks live */
+	for (unsigned step = 1; step <= 18; step++) {
+		sleep(10);
 		if (atomic_load_explicit(&g_mainq_alive, memory_order_acquire) != 0) {
-			break;
+			say("hakios: hb %us main queue alive (fd 2 %s)\n", step * 10, fcntl(2, F_GETFD) < 0 ? "closed" : "open");
+			continue;
 		}
-		say("hakios: SpringBoard main queue still blocked at %us:\n", step * 15);
-		stall_say(mthread, (uint64_t)step * 15000ULL);
+		say("hakios: SpringBoard main queue still blocked at %us (fd 2 %s):\n", step * 10,
+		    fcntl(2, F_GETFD) < 0 ? "closed" : "open");
+		if (step <= 6) {
+			stall_say(mthread, (uint64_t)step * 10000ULL);
+		}
 	}
 	mach_port_deallocate(mach_task_self(), mthread);
 	return NULL;
@@ -3087,6 +3170,7 @@ hakios_try_install_hooks(const char *reason, bool force_timeout)
 	    (force_timeout || (objc_getClass("UIDevice") != NULL && objc_getClass("UIApplication") != NULL))) {
 		status_bar_fallback_is_split();
 		original_app_send_event = (void (*)(id, SEL, id))replace_method("UIApplication", "sendEvent:", 0, (IMP)hk_app_send_event);
+		original_gr_set_state = (void (*)(id, SEL, long))replace_method("UIGestureRecognizer", "setState:", 0, (IMP)hk_gr_set_state);
 		/*
 		 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
 		 * hooking them here in the SpringBoard process covers both the status bar and any app that
