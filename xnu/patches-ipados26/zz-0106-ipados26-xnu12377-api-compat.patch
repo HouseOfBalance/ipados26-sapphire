@@ -1140,7 +1140,7 @@ index 917ecd5..0b4585a 100644
  	switch (options & PMAP_MAP_BD_MASK) {
  	case PMAP_MAP_BD_WCOMB:
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
-+		if (is_dram_addr(start) || (start >= 0x40000000ULL && start < 0x100000000ULL)) {
++		if (is_dram_addr(start) || (start >= 0x40000000ULL && start < 0x140000000ULL)) {
 +#else
  		if (is_dram_addr(start)) {
 +#endif
@@ -1152,7 +1152,7 @@ index 917ecd5..0b4585a 100644
  		break;
  	case VM_WIMG_WCOMB:
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
-+		if (is_dram_addr(pa) || (pa >= 0x40000000ULL && pa < 0x100000000ULL)) {
++		if (is_dram_addr(pa) || (pa >= 0x40000000ULL && pa < 0x140000000ULL)) {
 +#else
  		if (is_dram_addr(pa)) {
 +#endif

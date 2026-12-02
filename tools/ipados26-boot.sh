@@ -12,6 +12,7 @@ ufsroot="iosroot"
 gpu_mode="cpu"
 gpu_delay=""
 gpu_mhz=""
+gpu_pool=1
 autoreboot_args=""
 gpufw=()
 adt_opts=()
@@ -25,6 +26,7 @@ while [[ ${1:-} == --* ]]; do
 	--metal-stub) gpu_mode="metal-stub" ;;
 	--gpu-delay) shift; gpu_delay="$1" ;;
 	--gpu-mhz) shift; gpu_mhz="$1" ;;
+	--no-gpu-pool) gpu_pool=0 ;;
 	--cellular) adt_opts+=(--cellular) ;;
 	--ipad-canvas) adt_opts+=(--ipad-canvas) ;;
 	--home-button) adt_opts+=(--home-button) ;;
@@ -57,8 +59,8 @@ if [[ -n $gpu_mhz ]]; then
 	gpu_mhz_arg=" gpu_mhz=$gpu_mhz"
 fi
 case $gpu_mode in
-gpu) gpu_args="gpu=3 gpu_delay=$gpu_delay gpu_mmu=1 gpu_service=1 sweetfb_gpucopy=1 sweetmetal=2 sweetgl=1 sweet_glload=1 gpu_div=1${gpu_mhz_arg} sweetfb_direct=0 gpu_pool=1 glwait=0" ;;
-metal-stub) gpu_args="gpu=3 gpu_delay=$gpu_delay gpu_mmu=1 gpu_service=1 sweetfb_gpucopy=1 sweetmetal=1 sweetgl=1 sweet_glload=1 gpu_div=1${gpu_mhz_arg} sweetfb_direct=0 gpu_pool=1 glwait=0" ;;
+gpu) gpu_args="gpu=3 gpu_delay=$gpu_delay gpu_mmu=1 gpu_service=1 sweetfb_gpucopy=1 sweetmetal=2 sweetgl=1 sweet_glload=1 gpu_div=1${gpu_mhz_arg} sweetfb_direct=0 gpu_pool=$gpu_pool glwait=0" ;;
+metal-stub) gpu_args="gpu=3 gpu_delay=$gpu_delay gpu_mmu=1 gpu_service=1 sweetfb_gpucopy=1 sweetmetal=1 sweetgl=1 sweet_glload=1 gpu_div=1${gpu_mhz_arg} sweetfb_direct=0 gpu_pool=$gpu_pool glwait=0" ;;
 *) gpu_args="sweetmetal=0 sweetgl=0 sweet_glload=0" ;;
 esac
 
@@ -83,8 +85,8 @@ python3 tools/ipados26_mkadt.py shim/out/ipados26-sapphire.adt --highmem \
 	${gpufw[@]+"${gpufw[@]}"} ${adt_opts[@]+"${adt_opts[@]}"}
 
 # Default: CPU rendering first (sweetmetal=0 sweetgl=0 sweet_glload=0) at native 1080x2400 (sweetfb_native=1);
-# pass --gpu for Adreno 610 + Tweaks! (sweet_splash defaults to 0 in kernel; trimmed to keep cmdline <= 607 B.)
-cmdline="debug=0xc serial=3 cpus=$cpus keepsyms=1 -noprogress rd=ufsroot0 ufsroot=$ufsroot unentitled_ios_sim_launch=1 ignition_level=1 $rw launchd_unsecure_cache=1 amfi_get_out_of_my_way=1 cs_enforcement_disable=1 fips_mode=4 wdt=-1 ufslogsecs=1 $con sweettouch_rx=8640 sweettouch_ry=9600 sweettouchdelay=10 sweetusb=2 modem=0 wifi=1 sweetfb_native=1 sweetfb_hz=120 sweetcpufreq=1 ax_rt=1 ax_rm=1 $gpu_args sweetbl=0 $autoreboot_args $extra"
+# pass --gpu for Adreno 610 + Tweaks! (Keep sweet_splash=0 so shim skips splash.c; cmdline fits <= 607 B.)
+cmdline="debug=0xc serial=3 cpus=$cpus keepsyms=1 -noprogress rd=ufsroot0 ufsroot=$ufsroot unentitled_ios_sim_launch=1 ignition_level=1 $rw launchd_unsecure_cache=1 amfi_get_out_of_my_way=1 cs_enforcement_disable=1 fips_mode=4 wdt=-1 ufslogsecs=1 $con sweettouch_rx=8640 sweettouch_ry=9600 sweettouchdelay=10 sweetusb=2 modem=0 wifi=1 sweetfb_native=1 sweetfb_hz=120 sweetcpufreq=1 ax_rt=1 ax_rm=1 $gpu_args sweetbl=0 sweet_splash=0 $autoreboot_args $extra"
 cmdline=$(printf '%s' "$cmdline" | tr -s ' ' | sed 's/^ //; s/ $//')
 python3 tools/mkpayload.py "$kernel" shim/out/ipados26-sapphire.adt shim/out/payload-ipados26.bin \
 	--cmdline "$cmdline"
