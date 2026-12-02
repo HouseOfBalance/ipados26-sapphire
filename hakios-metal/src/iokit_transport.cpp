@@ -7,6 +7,8 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <mutex>
+#include <unordered_set>
 
 #include "hakios-metal/gpu.hpp"
 
@@ -16,14 +18,43 @@ namespace {
 
 class KernelGpu : public Transport {
 public:
-    explicit KernelGpu(io_connect_t c) : c_(c) { mach_timebase_info(&timebase_); }
+    explicit KernelGpu(io_connect_t c) : c_(c) {
+        mach_timebase_info(&timebase_);
+        // Query SapphireGPU GET_PARAM 0x1000 (gpool_enabled): when the 1 GiB GPU pool
+        // (0x100000000..0x140000000) is active, IOConnectMapMemory64 MUST pass
+        // kIOMapWriteCombineCache because IOUserClient::mapClientMemory64 overwrites
+        // the low 12 bits (including kIOMapCacheMask) of clientMemoryForType's *options.
+        MsmParam p{kPipe3D, 0x1000u, 0, 0, 0};
+        size_t out = sizeof(p);
+        if (IOConnectCallStructMethod(c_, kGetParam, &p, sizeof(p), &p, &out) == KERN_SUCCESS) {
+            wcBuffers_ = (p.value != 0);
+        }
+    }
     ~KernelGpu() override { IOServiceClose(c_); }
 
     int call(uint32_t request, void* data, size_t size) override {
         size_t returned = size;
         kern_return_t r = IOConnectCallStructMethod(c_, request, data, size, data, &returned);
         switch (r) {
-        case KERN_SUCCESS: return 0;
+        case KERN_SUCCESS:
+            if (wcBuffers_) {
+                if (request == kHakiosSurface && size >= sizeof(HakiosSurface)) {
+                    const auto* s = reinterpret_cast<const HakiosSurface*>(data);
+                    if (s->handle != 0 && s->handle != kHakiosDescribe) {
+                        std::lock_guard<std::mutex> lk(handleMu_);
+                        surfaceHandles_.insert(s->handle);
+                    }
+                } else if (request == kGemNew && size >= sizeof(MsmGemNew)) {
+                    const auto* n = reinterpret_cast<const MsmGemNew*>(data);
+                    std::lock_guard<std::mutex> lk(handleMu_);
+                    surfaceHandles_.erase(n->handle);
+                } else if (request == kGemClose && size >= sizeof(DrmGemClose)) {
+                    const auto* cl = reinterpret_cast<const DrmGemClose*>(data);
+                    std::lock_guard<std::mutex> lk(handleMu_);
+                    surfaceHandles_.erase(cl->handle);
+                }
+            }
+            return 0;
         case kIOReturnNoMemory: return ENOMEM;
         case kIOReturnBadArgument: return EINVAL;
         case kIOReturnTimeout: return ETIMEDOUT;
@@ -41,8 +72,15 @@ public:
     void* map(uint32_t handle, uint64_t) override {
         mach_vm_address_t address = 0;
         mach_vm_size_t size = 0;
-        // as the driver made the memory: write-combined, the way Linux hands it to freedreno
-        if (IOConnectMapMemory64(c_, handle, mach_task_self(), &address, &size, kIOMapAnywhere) != KERN_SUCCESS) {
+        bool isSurface = false;
+        if (wcBuffers_) {
+            std::lock_guard<std::mutex> lk(handleMu_);
+            isSurface = surfaceHandles_.count(handle) != 0;
+        }
+        // Pool BOs live outside XNU DRAM and must request kIOMapWriteCombineCache explicitly
+        // (matching redwood_drm.c); IOSurface BOs remain cacheable kernel memory.
+        IOOptionBits opts = kIOMapAnywhere | (wcBuffers_ && !isSurface ? kIOMapWriteCombineCache : 0);
+        if (IOConnectMapMemory64(c_, handle, mach_task_self(), &address, &size, opts) != KERN_SUCCESS) {
             return nullptr;
         }
         return reinterpret_cast<void*>(uintptr_t(address));
@@ -62,6 +100,9 @@ public:
 private:
     io_connect_t c_;
     mach_timebase_info_data_t timebase_{};
+    bool wcBuffers_ = false;
+    std::mutex handleMu_;
+    std::unordered_set<uint32_t> surfaceHandles_;
 };
 
 }  // namespace
