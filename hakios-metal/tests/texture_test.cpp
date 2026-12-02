@@ -1342,3 +1342,29 @@ TEST(cow_replace_keeps_views_attached_and_detaches_inflight_buffer) {
     CHECK(swiz->read(0, 0, 16, 8, out.data(), 16 * 4, &why));
     CHECK(out == patC);
 }
+
+// Full-screen 1080x2400 BGRA8 (10 MiB) and RGBA16Float Liquid Glass (20 MiB) render targets must fit inside
+// Gpu's userspace BO pool instead of triggering hundreds of gemNew/gemClose syscalls per second.
+TEST(bo_pool_recycles_fullscreen_rgba16f_targets) {
+    Rig r;
+    r.gpu.setPoolEnabled(true);
+    int err = 0;
+    const uint64_t rtBytes = 20ull << 20;   // 20 MiB (1080x2400x8 RGBA16Float)
+    uint32_t handle1 = 0;
+    {
+        auto b1 = r.gpu.newBo(rtBytes, kBoWriteCombined, &err);
+        CHECK_EQ(err, 0);
+        CHECK(b1 != nullptr);
+        if (b1 == nullptr) return;
+        handle1 = b1->handle();
+    }
+    CHECK_EQ(r.gpu.pooledCount(), size_t(1));
+    CHECK(r.gpu.pooledBytes() >= rtBytes);
+    auto b2 = r.gpu.newBo(rtBytes, kBoWriteCombined, &err);
+    CHECK_EQ(err, 0);
+    CHECK(b2 != nullptr);
+    if (b2 != nullptr) {
+        CHECK_EQ(b2->handle(), handle1);   // recycled from pool without a new gemNew
+    }
+    CHECK_EQ(r.gpu.pooledCount(), size_t(0));
+}

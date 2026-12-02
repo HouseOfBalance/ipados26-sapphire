@@ -82,10 +82,15 @@
 #define SLEW_SPIKE_MC           15000           /* > 15.0 °C jump in one 3 s poll -> median gate */
 #define MAX_STALE_POLLS         5               /* Hold last valid reading up to 5 failed polls */
 
-/* Thermal entry thresholds & asymmetric cool-down hysteresis (millicelsius) */
-#define TRIP_FAIR_ENTER         40000           /* 40.0 °C: Nominal -> Fair */
-#define TRIP_SERIOUS_ENTER      45000           /* 45.0 °C: Fair    -> Serious */
-#define TRIP_CRITICAL_ENTER     50000           /* 50.0 °C: Serious -> Critical (immediate!) */
+/* Thermal entry thresholds & asymmetric cool-down hysteresis (millicelsius)
+ * Effective scale: battery/skin raw m°C, silicon die (ZONE_SOC/ZONE_GPU) offset by -33 °C:
+ *   - Fair:     44.0 °C bat/skin | 77.0 °C silicon Tj (keep 120 Hz, gentle CPU 2.4 GHz / GPU 900 MHz)
+ *   - Serious:  48.0 °C bat/skin | 81.0 °C silicon Tj (CPU 1.9 GHz, GPU 610 MHz, 90 Hz)
+ *   - Critical: 52.0 °C bat/skin | 85.0 °C silicon Tj (CPU 400 MHz, GPU 310 MHz, 60 Hz; matches JEITA too-hot) */
+#define SILICON_TJ_OFFSET_MC    33000           /* 33.0 °C silicon-to-skin offset for SM6225Pro 6 nm die */
+#define TRIP_FAIR_ENTER         44000           /* 44.0 °C eff: Nominal -> Fair */
+#define TRIP_SERIOUS_ENTER      48000           /* 48.0 °C eff: Fair    -> Serious */
+#define TRIP_CRITICAL_ENTER     52000           /* 52.0 °C eff: Serious -> Critical (immediate!) */
 
 #define TRIP_NORMAL_MAX         TRIP_FAIR_ENTER
 #define TRIP_WARM_MAX           TRIP_SERIOUS_ENTER
@@ -515,8 +520,10 @@ sample_zone_filtered(int i)
 
 	zf->stale_polls = 0;
 
+	const int tj_off = (i == ZONE_SOC || i == ZONE_GPU) ? SILICON_TJ_OFFSET_MC : 0;
+
 	if (!zf->seeded) {
-		if (raw >= TRIP_FAIR_ENTER) {
+		if (raw - tj_off >= TRIP_FAIR_ENTER) {
 			raw = confirm_tsens_reading(i, raw);
 		}
 		for (int k = 0; k < MEDIAN_WINDOW; k++) {
@@ -529,7 +536,7 @@ sample_zone_filtered(int i)
 		return zf->ema_mc;
 	}
 
-	if (raw >= TRIP_CRITICAL_ENTER && zf->last_raw_mc < TRIP_CRITICAL_ENTER) {
+	if (raw - tj_off >= TRIP_CRITICAL_ENTER && zf->last_raw_mc - tj_off < TRIP_CRITICAL_ENTER) {
 		raw = confirm_tsens_reading(i, raw);
 	}
 
@@ -804,10 +811,10 @@ apply_gpu_policy(void)
 		target_hz = 60;
 		target_gpu = min_int(base_gpu, GPU_FREQ_CRIT_HZ);
 	} else if (therm_policy & POLICY_GPU_LIMIT_610) {
-		target_hz = 60;
+		target_hz = saved_fb_hz > 90 ? 90 : saved_fb_hz;
 		target_gpu = min_int(base_gpu, GPU_FREQ_SERIOUS_HZ);
 	} else if (therm_policy & POLICY_GPU_LIMIT_900) {
-		target_hz = saved_fb_hz > 90 ? 90 : saved_fb_hz;
+		target_hz = saved_fb_hz; /* keep full 120 Hz in Fair to avoid needless FPS drops */
 		target_gpu = min_int(base_gpu, GPU_FREQ_FAIR_HZ);
 	}
 
@@ -949,11 +956,11 @@ evaluate_thermal_state(void)
 		}
 		/*
 		 * Zone 0 (SoC TSENS0) and Zone 1 (GPU) report raw silicon junction Tj
-		 * (normally 50..70 C during active load), whereas TRIP_* thresholds
-		 * (40 / 45 / 50 C) are skin/battery temperatures. Offset Tj by 30 C so
-		 * throttling starts at 70 C / 75 C / 80 C die (or 40 / 45 / 50 C battery/skin).
+		 * (normally 50..72 C during active load), whereas TRIP_* thresholds
+		 * (44 / 48 / 52 C) are skin/battery temperatures. Offset Tj by SILICON_TJ_OFFSET_MC (33 C)
+		 * so throttling starts at 77 C / 81 C / 85 C die (or 44 / 48 / 52 C battery/skin).
 		 */
-		int eff = (i == ZONE_SOC || i == ZONE_GPU) ? (temp - 30000) : temp;
+		int eff = (i == ZONE_SOC || i == ZONE_GPU) ? (temp - SILICON_TJ_OFFSET_MC) : temp;
 		if (eff < 0) {
 			eff = 0;
 		}

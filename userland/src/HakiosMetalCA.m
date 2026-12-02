@@ -783,8 +783,7 @@ static void hm_fps_shadow(BOOL in, double seconds);   /* metal_fps's count of th
 static void hm_fps_encoded(double seconds, BOOL held);   /* metal_fps: a buffer's making to its commit */
 static BOOL hm_timeline_on(void);   /* metal_fps=timeline */
 static void hm_fps_waited(double seconds);   /* metal_fps: time in -waitUntilCompleted */
-static void hm_fps_drew(double seconds, unsigned cpu);   /* metal_fps: our time in a draw call */
-static void hm_fps_core(double seconds);   /* metal_fps: the core's time in a draw call */
+static void hm_fps_drew_both(double seconds, double coreSeconds, unsigned cpu, uint64_t tpidr);   /* metal_fps: our time in a draw call */
 static BOOL hm_fps_on(void);                          /* metal_fps: command buffers timed pass by pass */
 #define HM_CACHE_DIR  "/private/var/db/hakios-metal-cache"     /* compiled stages, kept across boots by var_store */
 #define HM_CACHE_SEED "/redwood/share/hakios-metal-cache"     /* the same, baked into the image (read-only) */
@@ -1447,6 +1446,13 @@ HM_REFUSES_OUT_LOUD
 - (hakios_metal_kernel *)hakiosKernel;
 @end
 
+struct hm_spec_slot {
+	uint64_t hash;
+	hakios_metal_program *program;
+	uint8_t data[64];
+	uint8_t length;
+};
+
 /* A render pipeline state: a vertex and a fragment function compiled and linked by hakios-metal for one colour
  * attachment (hakios_metal_program), under Metal's own base class. The ivar names are prefixed so that none shadows the
  * base's _device and _label, which its designated initialiser fills from the descriptor. */
@@ -1454,6 +1460,7 @@ HM_REFUSES_OUT_LOUD
 	HakiosMetalDevice *_hakiosDevice;
 	hakios_metal_program *_program;
 	uint64_t _hakiosUniqueIdentifier;   /* the base's uniqueIdentifier is a nil-stub; see the sampler */
+	BOOL _isLumaBoost;                  /* cached "+luma_boost_l" check so draws avoid strstr */
 	/* an uber shader's specialisations (hakiosProgramFor:): its fragment bitcode and constants, the constant buffer
 	 * whose bytes choose its path, and the programs compiled for each content seen (NSNull while one compiles) */
 	NSData *_fsAir;
@@ -1463,10 +1470,16 @@ HM_REFUSES_OUT_LOUD
 	unsigned _specLength;
 	BOOL _specSync;
 	NSMutableDictionary *_specialised;
+	pthread_mutex_t _specLock;
+	struct hm_spec_slot *_specFast;     /* lock-minimal, zero-alloc C lookup table (up to 256 entries) */
+	unsigned _specFastCount;
+	unsigned _specFastLast;
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device program:(hakios_metal_program *)program
 			  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
 - (hakios_metal_program *)hakiosProgram;
+- (BOOL)hakiosHasSpec;
+- (BOOL)hakiosIsLumaBoost;
 - (void)hakiosKeepFragment:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count;
 - (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count;
 @end
@@ -1556,6 +1569,7 @@ HM_REFUSES_OUT_LOUD
 	HakiosMetalCommandBuffer *_commandBuffer;   /* not retained: the base class retains it until -endEncoding */
 	hakios_metal_cb *_sub;                      /* a parallel encoder's sub-encoder: its own core command buffer, owned
 	                                             * by this encoder and appended by the parallel encoder; NULL otherwise */
+	hakios_metal_cb *_cachedCb;                 /* cached target CB pointer (avoids ObjC dispatch per draw) */
 	BOOL _isSubEncoder;
 	HakiosMetalTexture *_colorTexture;          /* colour attachment 0, retained until the encoder goes */
 	HakiosMetalTexture *_resolveFrom[8], *_resolveTo[8];   /* each colour attachment's samples and its resolveTexture, retained */
@@ -1563,6 +1577,9 @@ HM_REFUSES_OUT_LOUD
 	BOOL _resolving[8];                         /* the store action resolves (2, 3, or Unknown with a resolveTexture): at -endEncoding */
 	struct hakios_metal_render_pass _pass;      /* its hakios texture, load and store actions, clear colour */
 	HakiosMetalRenderPipelineState *_pipeline;
+	hakios_metal_program *_pipeProgram;         /* cached [_pipeline hakiosProgram] */
+	BOOL _pipeHasSpec;                          /* cached [_pipeline hakiosHasSpec] */
+	BOOL _pipeIsLumaBoost;                      /* cached [_pipeline hakiosIsLumaBoost] */
 	struct hakios_metal_viewport _viewport;
 	struct hakios_metal_scissor _scissor;
 	BOOL _hasViewport, _hasScissor;             /* unset: hakios-metal takes the whole attachment (NULL) */
@@ -1570,13 +1587,19 @@ HM_REFUSES_OUT_LOUD
 	NSUInteger _indirectOffset;
 	HakiosMetalBuffer *_vsBuffers[HM_MAX_BUFFERS];
 	HakiosMetalBuffer *_fsBuffers[HM_MAX_BUFFERS];
+	hakios_metal_buffer *_vsBufRaw[HM_MAX_BUFFERS];
+	hakios_metal_buffer *_fsBufRaw[HM_MAX_BUFFERS];
 	uint64_t _vsOffsets[HM_MAX_BUFFERS], _fsOffsets[HM_MAX_BUFFERS];
 	unsigned _vsHighest, _fsHighest;            /* one past the highest index bound, per stage */
 	HakiosMetalTexture *_fsTextures[HM_MAX_TEXTURES];         /* the fragment stage's [[texture(n)]], retained */
+	hakios_metal_texture *_fsTexRaw[HM_MAX_TEXTURES];
 	HakiosMetalSamplerState *_fsSamplers[HM_MAX_SAMPLERS];    /* ... and [[sampler(n)]] */
+	hakios_metal_sampler *_fsSampRaw[HM_MAX_SAMPLERS];
 	unsigned _fsHighestTexture, _fsHighestSampler;
 	HakiosMetalTexture *_vsTextures[HM_MAX_TEXTURES];         /* the vertex stage's, the same way */
+	hakios_metal_texture *_vsTexRaw[HM_MAX_TEXTURES];
 	HakiosMetalSamplerState *_vsSamplers[HM_MAX_SAMPLERS];
+	hakios_metal_sampler *_vsSampRaw[HM_MAX_SAMPLERS];
 	unsigned _vsHighestTexture, _vsHighestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setVertexBytes:/-setFragmentBytes: made */
 	MTLWinding _frontFacingWinding;             /* -setFrontFacingWinding:'s, also in _pass.winding for the draws */
@@ -6887,26 +6910,19 @@ hm_sample_report(void)
 	hm_sampled = 0;
 }
 
-/* the driver's own time in a draw call (the plug-in's and the core's encoding), of the caller's thread */
+/* the driver's own time in a draw call (the plug-in's and the core's encoding), combined in one lock */
 static void
-hm_fps_drew(double seconds, unsigned cpu)
+hm_fps_drew_both(double seconds, double coreSeconds, unsigned cpu, uint64_t tpidr)
 {
 	pthread_mutex_lock(&hm_fps.lock);
 	hm_fps.drawCpu += seconds;
+	hm_fps.coreCpu += coreSeconds;
 	hm_fps.drawCalls++;
 	if (cpu < 8) {
 		hm_fps.drawsOn[cpu]++;
 		hm_fps.drawUsOn[cpu] += seconds * 1e6;
 	}
-	pthread_mutex_unlock(&hm_fps.lock);
-}
-
-/* ...and of that, the core's (hakios_metal_cb_draw*) */
-static void
-hm_fps_core(double seconds)
-{
-	pthread_mutex_lock(&hm_fps.lock);
-	hm_fps.coreCpu += seconds;
+	hm_fps.lastTpidr = tpidr;
 	pthread_mutex_unlock(&hm_fps.lock);
 }
 
@@ -8261,11 +8277,20 @@ HM_REFUSES_OUT_LOUD
 	_hakiosDevice = [device retain];
 	_program = program;
 	_hakiosUniqueIdentifier = hm_next_resource_id();
+	_specBinding = -1;
+	pthread_mutex_init(&_specLock, NULL);
+	{
+		const char *pname = program != NULL ? hakios_metal_program_name(program) : NULL;
+		_isLumaBoost = (pname != NULL && strstr(pname, "+luma_boost_l") != NULL);
+	}
 	return self;
 }
 
 - (void)dealloc
 {
+	pthread_mutex_destroy(&_specLock);
+	free(_specFast);
+	_specFast = NULL;
 	for (id v in [_specialised objectEnumerator]) {
 		if ([v isKindOfClass:[NSValue class]]) hakios_metal_program_free((hakios_metal_program *)[v pointerValue]);
 	}
@@ -8279,6 +8304,8 @@ HM_REFUSES_OUT_LOUD
 }
 
 - (hakios_metal_program *)hakiosProgram { return _program; }
+- (BOOL)hakiosHasSpec { return _specBinding >= 0; }
+- (BOOL)hakiosIsLumaBoost { return _isLumaBoost; }
 
 /* boot-arg metal_nospec: every draw with the pipeline's own program, no uber shader specialised */
 static BOOL
@@ -8321,6 +8348,43 @@ hm_spec_off(void)
 	_fsConstantCount = count < 64 ? count : 64;
 	memcpy(_fsConstants, constants, _fsConstantCount * sizeof(*constants));
 	_specialised = [[NSMutableDictionary alloc] init];
+	_specFast = calloc(256, sizeof(struct hm_spec_slot));
+	_specFastCount = 0;
+	_specFastLast = 0;
+}
+
+static inline uint64_t
+hm_spec_hash(const uint8_t *p, unsigned len)
+{
+	uint64_t h = 14695981039346656037ULL;
+	for (unsigned i = 0; i < len; i++) {
+		h = (h ^ p[i]) * 1099511628211ULL;
+	}
+	return h;
+}
+
+- (void)hakiosRecordFastSpec:(const uint8_t *)src length:(unsigned)len hash:(uint64_t)h program:(hakios_metal_program *)prog
+{
+	if (_specFast == NULL || prog == NULL || len > 64) return;
+	pthread_mutex_lock(&_specLock);
+	for (unsigned i = 0; i < _specFastCount; i++) {
+		struct hm_spec_slot *s = &_specFast[i];
+		if (s->hash == h && s->length == len && memcmp(s->data, src, len) == 0) {
+			s->program = prog;
+			_specFastLast = i;
+			pthread_mutex_unlock(&_specLock);
+			return;
+		}
+	}
+	if (_specFastCount < 256) {
+		struct hm_spec_slot *s = &_specFast[_specFastCount];
+		s->hash = h;
+		s->program = prog;
+		s->length = (uint8_t)len;
+		memcpy(s->data, src, len);
+		_specFastLast = _specFastCount++;
+	}
+	pthread_mutex_unlock(&_specLock);
 }
 
 /* the program for a draw whose fragment buffers are BUFFERS: the one compiled for what the deciding buffer holds, or
@@ -8336,7 +8400,37 @@ hm_spec_off(void)
 	const uint8_t *bytes = (const uint8_t *)hakios_metal_buffer_contents(buffers[_specBinding]);
 	const uint64_t length = hakios_metal_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
 	if (bytes == NULL || at > length || length - at < _specLength) return _program;
-	NSData *key = [NSData dataWithBytes:bytes + at length:_specLength];
+	const uint8_t *src = bytes + at;
+	const uint64_t h = hm_spec_hash(src, _specLength);
+
+	/* Fast path: zero-alloc C table lookup (no NSData, no global syncLock, no @synchronized) */
+	if (_specFast != NULL) {
+		pthread_mutex_lock(&_specLock);
+		const unsigned n = _specFastCount;
+		if (n != 0) {
+			const unsigned last = _specFastLast;
+			if (last < n) {
+				const struct hm_spec_slot *s = &_specFast[last];
+				if (s->hash == h && s->length == _specLength && memcmp(s->data, src, _specLength) == 0) {
+					hakios_metal_program *hit = s->program;
+					pthread_mutex_unlock(&_specLock);
+					return hit;
+				}
+			}
+			for (unsigned i = 0; i < n; i++) {
+				const struct hm_spec_slot *s = &_specFast[i];
+				if (s->hash == h && s->length == _specLength && memcmp(s->data, src, _specLength) == 0) {
+					hakios_metal_program *hit = s->program;
+					_specFastLast = i;
+					pthread_mutex_unlock(&_specLock);
+					return hit;
+				}
+			}
+		}
+		pthread_mutex_unlock(&_specLock);
+	}
+
+	NSData *key = [NSData dataWithBytes:src length:_specLength];
 	hakios_metal_program *found = _program;
 	BOOL start = NO;
 
@@ -8370,8 +8464,11 @@ hm_spec_off(void)
 				@synchronized(self) {
 					[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
 				}
+				[self hakiosRecordFastSpec:[key bytes] length:(unsigned)[key length] hash:h program:p];
 				found = p;
 			}
+		} else if (found != _program) {
+			[self hakiosRecordFastSpec:[key bytes] length:(unsigned)[key length] hash:h program:found];
 		}
 		pthread_mutex_unlock(&syncLock);
 		return found;
@@ -8386,6 +8483,9 @@ hm_spec_off(void)
 			[_specialised setObject:[NSNull null] forKey:key];
 			start = YES;
 		}
+	}
+	if (found != _program) {
+		[self hakiosRecordFastSpec:[key bytes] length:(unsigned)[key length] hash:h program:found];
 	}
 	if (start) {
 		dispatch_once(&once, ^{
@@ -8410,6 +8510,9 @@ hm_spec_off(void)
 			}
 			@synchronized(self) {
 				if (p != NULL) [_specialised setObject:[NSValue valueWithPointer:p] forKey:keyCopy];
+			}
+			if (p != NULL) {
+				[self hakiosRecordFastSpec:[keyCopy bytes] length:(unsigned)[keyCopy length] hash:h program:p];
 			}
 			[keyCopy release];
 			[self release];
@@ -8514,6 +8617,7 @@ hm_spec_off(void)
 	_commandBuffer = commandBuffer;
 	_sub = sub;
 	_isSubEncoder = (sub != NULL);
+	_cachedCb = _isSubEncoder ? sub : [commandBuffer hakiosCommandBuffer];
 	_colorTexture = [texture retain];
 	_pass = *pass;
 	_frontFacingWinding = MTLWindingClockwise;   /* Metal's default */
@@ -8584,6 +8688,9 @@ hm_spec_off(void)
 	[state retain];
 	[_pipeline release];
 	_pipeline = state;
+	_pipeProgram = _pipeline != nil ? [_pipeline hakiosProgram] : NULL;
+	_pipeHasSpec = _pipeline != nil && [_pipeline hakiosHasSpec];
+	_pipeIsLumaBoost = _pipeline != nil && [_pipeline hakiosIsLumaBoost];
 }
 
 /* --- viewport and scissor: stored, handed to the draw; unset means the whole attachment (znear 0, zfar 1) --- */
@@ -8633,7 +8740,7 @@ hm_spec_off(void)
 
 /* a buffer of this device at INDEX of TABLE, or the reason it cannot be; nil unbinds */
 - (void)hakiosBind:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index stage:(const char *)stage
-	     table:(HakiosMetalBuffer **)table offsets:(uint64_t *)offsets highest:(unsigned *)highest
+	     table:(HakiosMetalBuffer **)table rawTable:(hakios_metal_buffer **)rawTable offsets:(uint64_t *)offsets highest:(unsigned *)highest
 {
 	if (index >= HM_MAX_BUFFERS) {
 		hm_print("refused: %s buffer index %lu is past Metal's table of %d\n", stage, (unsigned long)index, HM_MAX_BUFFERS);
@@ -8649,6 +8756,7 @@ hm_spec_off(void)
 	[buffer retain];
 	[table[index] release];
 	table[index] = buffer;
+	rawTable[index] = buffer != nil ? [(HakiosMetalBuffer *)buffer hakiosBuffer] : NULL;
 	offsets[index] = offset;
 	if (buffer != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
@@ -8657,12 +8765,12 @@ hm_spec_off(void)
 
 - (void)setVertexBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	[self hakiosBind:buffer offset:offset atIndex:index stage:"vertex" table:_vsBuffers offsets:_vsOffsets highest:&_vsHighest];
+	[self hakiosBind:buffer offset:offset atIndex:index stage:"vertex" table:_vsBuffers rawTable:_vsBufRaw offsets:_vsOffsets highest:&_vsHighest];
 }
 
 - (void)setFragmentBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	[self hakiosBind:buffer offset:offset atIndex:index stage:"fragment" table:_fsBuffers offsets:_fsOffsets highest:&_fsHighest];
+	[self hakiosBind:buffer offset:offset atIndex:index stage:"fragment" table:_fsBuffers rawTable:_fsBufRaw offsets:_fsOffsets highest:&_fsHighest];
 }
 
 /* Metal's rule: this moves a buffer already bound at the index, so with nothing bound there is nothing to move */
@@ -8747,10 +8855,12 @@ hm_spec_off(void)
 		return;
 	}
 	HakiosMetalTexture **table = vertex ? _vsTextures : _fsTextures;
+	hakios_metal_texture **rawTable = vertex ? _vsTexRaw : _fsTexRaw;
 	unsigned *highest = vertex ? &_vsHighestTexture : &_fsHighestTexture;
 	[texture retain];
 	[table[index] release];
 	table[index] = texture;
+	rawTable[index] = texture != nil ? [(HakiosMetalTexture *)texture hakiosTexture] : NULL;
 	[(HakiosMetalTexture *)texture hakiosRefreshShadow];
 	if (texture != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
@@ -8771,10 +8881,12 @@ hm_spec_off(void)
 		return;
 	}
 	HakiosMetalSamplerState **table = vertex ? _vsSamplers : _fsSamplers;
+	hakios_metal_sampler **rawTable = vertex ? _vsSampRaw : _fsSampRaw;
 	unsigned *highest = vertex ? &_vsHighestSampler : &_fsHighestSampler;
 	[sampler retain];
 	[table[index] release];
 	table[index] = sampler;
+	rawTable[index] = sampler != nil ? [(HakiosMetalSamplerState *)sampler hakiosSampler] : NULL;
 	if (sampler != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}
@@ -9203,11 +9315,13 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
        indexBuffer:(id)indexBuffer indexType:(MTLIndexType)indexType indexOffset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
       baseInstance:(NSUInteger)baseInstance
 {
-	const double began = hm_fps_on() ? hm_now() : 0;
+	const BOOL fps = hm_fps_on();
+	const double began = fps ? hm_now() : 0;
+	double coreSec = 0;
 	uint64_t tpidr = 0;
 
-	if (began != 0) __asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(tpidr));   /* (the processor number: set_thread_registers, cswitch.s) */
-	if (began != 0 && hm_sampling()) {
+	if (fps) __asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(tpidr));   /* (the processor number: set_thread_registers, cswitch.s) */
+	if (fps && hm_sampling()) {
 		static dispatch_once_t once;
 		dispatch_once(&once, ^{
 			pthread_t th;
@@ -9216,29 +9330,25 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hm_sample_thread = mach_thread_self();
 	}
 	[self hakiosDrawOnce:primitive vertexStart:start vertexCount:count instanceCount:instances indexBuffer:indexBuffer indexType:indexType
-		 indexOffset:indexOffset baseVertex:baseVertex baseInstance:baseInstance];
-	if (began != 0 && hm_sampling()) {
+		 indexOffset:indexOffset baseVertex:baseVertex baseInstance:baseInstance coreSeconds:fps ? &coreSec : NULL];
+	if (fps && hm_sampling()) {
 		const mach_port_t me = hm_sample_thread;
 		hm_sample_thread = 0;
 		mach_port_deallocate(mach_task_self(), me);
 	}
-	if (began != 0) hm_fps_drew(hm_now() - began, (unsigned)(tpidr & 0xfff));
-	if (began != 0) hm_fps.lastTpidr = tpidr;
+	if (fps) hm_fps_drew_both(hm_now() - began, coreSec, (unsigned)(tpidr & 0xfff), tpidr);
 }
 
 - (void)hakiosDrawOnce:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
 	   indexBuffer:(id)indexBuffer indexType:(MTLIndexType)indexType indexOffset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
-	  baseInstance:(NSUInteger)baseInstance
+	  baseInstance:(NSUInteger)baseInstance coreSeconds:(double *)coreOut
 {
-	hakios_metal_cb *cb = [self hakiosCb];
+	hakios_metal_cb *cb = _cachedCb;
 	int drawn;
-	hakios_metal_buffer *vs[HM_MAX_BUFFERS], *fs[HM_MAX_BUFFERS];
 	/* an indirect draw's buffer, taken here so that no return below leaves it for the next draw */
 	id indirectArgs = _indirectArgs;
 	NSUInteger indirectOffset = _indirectOffset;
 	_indirectArgs = nil;
-	hakios_metal_texture *fsTex[HM_MAX_TEXTURES], *vsTex[HM_MAX_TEXTURES];
-	hakios_metal_sampler *fsSamp[HM_MAX_SAMPLERS], *vsSamp[HM_MAX_SAMPLERS];
 
 	if (_pipeline == nil) {
 		hm_print("refused: a draw with no render pipeline state; the command buffer is failed\n");
@@ -9250,52 +9360,38 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hakios_metal_cb_refuse(cb, _refused);
 		return;
 	}
-	for (unsigned i = 0; i < _vsHighest; i++) {
-		vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] hakiosBuffer] : NULL;
-	}
-	for (unsigned i = 0; i < _fsHighest; i++) {
-		fs[i] = _fsBuffers[i] != nil ? [_fsBuffers[i] hakiosBuffer] : NULL;
-	}
-	for (unsigned i = 0; i < _fsHighestTexture; i++) {
-		fsTex[i] = _fsTextures[i] != nil ? [_fsTextures[i] hakiosTexture] : NULL;
-		if (_fsTextures[i] != nil && hm_timeline_on()) {
-			unsigned kind = [_fsTextures[i] hakiosStorageKind];
-			const unsigned origin = hakios_metal_texture_origin([_fsTextures[i] hakiosTexture]);
-			if (origin == 2) kind = 2;   /* (over a buffer's rows: counted where managed was, which iOS has not) */
-			if (origin == 3) kind = 5;   /* (compressed) */
-			const double bytes = 4.0 * [_fsTextures[i] width] * [_fsTextures[i] height];
-			if (kind < 6 && bytes >= 65536) {
-				pthread_mutex_lock(&hm_fps.lock);
-				hm_fps.sampledBytes[kind] += bytes;
-				/* ...and by size and origin, the 16 first kinds seen */
-				const unsigned w = (unsigned)[_fsTextures[i] width], h = (unsigned)[_fsTextures[i] height];
-				unsigned k = 0;
-				while (k < 16 && hm_fps.bySize[k].bytes != 0 && !(hm_fps.bySize[k].w == w && hm_fps.bySize[k].h == h && hm_fps.bySize[k].origin == origin)) k++;
-				if (k < 16) {
-					hm_fps.bySize[k].w = w, hm_fps.bySize[k].h = h, hm_fps.bySize[k].origin = origin;
-					hm_fps.bySize[k].bytes += bytes;
+	if (hm_timeline_on()) {
+		for (unsigned i = 0; i < _fsHighestTexture; i++) {
+			if (_fsTextures[i] != nil) {
+				unsigned kind = [_fsTextures[i] hakiosStorageKind];
+				const unsigned origin = hakios_metal_texture_origin(_fsTexRaw[i]);
+				if (origin == 2) kind = 2;   /* (over a buffer's rows: counted where managed was, which iOS has not) */
+				if (origin == 3) kind = 5;   /* (compressed) */
+				const double bytes = 4.0 * [_fsTextures[i] width] * [_fsTextures[i] height];
+				if (kind < 6 && bytes >= 65536) {
+					pthread_mutex_lock(&hm_fps.lock);
+					hm_fps.sampledBytes[kind] += bytes;
+					/* ...and by size and origin, the 16 first kinds seen */
+					const unsigned w = (unsigned)[_fsTextures[i] width], h = (unsigned)[_fsTextures[i] height];
+					unsigned k = 0;
+					while (k < 16 && hm_fps.bySize[k].bytes != 0 && !(hm_fps.bySize[k].w == w && hm_fps.bySize[k].h == h && hm_fps.bySize[k].origin == origin)) k++;
+					if (k < 16) {
+						hm_fps.bySize[k].w = w, hm_fps.bySize[k].h = h, hm_fps.bySize[k].origin = origin;
+						hm_fps.bySize[k].bytes += bytes;
+					}
+					pthread_mutex_unlock(&hm_fps.lock);
 				}
-				pthread_mutex_unlock(&hm_fps.lock);
 			}
 		}
 	}
-	for (unsigned i = 0; i < _fsHighestSampler; i++) {
-		fsSamp[i] = _fsSamplers[i] != nil ? [_fsSamplers[i] hakiosSampler] : NULL;
-	}
-	for (unsigned i = 0; i < _vsHighestTexture; i++) {
-		vsTex[i] = _vsTextures[i] != nil ? [_vsTextures[i] hakiosTexture] : NULL;
-	}
-	for (unsigned i = 0; i < _vsHighestSampler; i++) {
-		vsSamp[i] = _vsSamplers[i] != nil ? [_vsSamplers[i] hakiosSampler] : NULL;
-	}
-	hakios_metal_cb_set_vertex_textures(cb, vsTex, _vsHighestTexture, vsSamp, _vsHighestSampler);
-	hakios_metal_program *program = [_pipeline hakiosProgramFor:fs offsets:_fsOffsets count:_fsHighest];
+	hakios_metal_cb_set_vertex_textures(cb, _vsTexRaw, _vsHighestTexture, _vsSampRaw, _vsHighestSampler);
+	hakios_metal_program *program = _pipeHasSpec ? [_pipeline hakiosProgramFor:_fsBufRaw offsets:_fsOffsets count:_fsHighest] : _pipeProgram;
 
-	hm_dump_config(hakios_metal_program_name(program), fs, _fsOffsets, _fsHighest);
-	if (hm_trace_draw([_pipeline hakiosProgram], hakios_metal_program_name([_pipeline hakiosProgram]), &_pass, fsTex, _fsHighestTexture, (unsigned)primitive, 0)) {
+	hm_dump_config(hakios_metal_program_name(program), _fsBufRaw, _fsOffsets, _fsHighest);
+	if (hm_trace_draw(_pipeProgram, hakios_metal_program_name(_pipeProgram), &_pass, _fsTexRaw, _fsHighestTexture, (unsigned)primitive, 0)) {
 		return;
 	}
-	if (hm_luma_boost_left_out(hakios_metal_program_name([_pipeline hakiosProgram]))) {
+	if (_pipeIsLumaBoost && hm_luma_boost_left_out(hakios_metal_program_name(_pipeProgram))) {
 		return;
 	}
 	if (indexBuffer != nil && ![indexBuffer isKindOfClass:[HakiosMetalBuffer class]]) {
@@ -9317,24 +9413,24 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		}
 		hakios_metal_cb_set_indirect(cb, [(HakiosMetalBuffer *)indirectArgs hakiosBuffer], (uint64_t)indirectOffset);
 	}
-	const double coreBegan = hm_fps_on() ? hm_now() : 0;
+	const double coreBegan = coreOut != NULL ? hm_now() : 0;
 	if (indexBuffer != nil) {
 		drawn = hakios_metal_cb_draw_indexed(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
 						     (unsigned)primitive, (unsigned)count, (unsigned)indexType, [(HakiosMetalBuffer *)indexBuffer hakiosBuffer],
-						     (uint64_t)indexOffset, (unsigned)instances, (int)baseVertex, (unsigned)baseInstance, vs, _vsOffsets, _vsHighest, fs,
-						     _fsOffsets, _fsHighest, fsTex, _fsHighestTexture, fsSamp, _fsHighestSampler);
+						     (uint64_t)indexOffset, (unsigned)instances, (int)baseVertex, (unsigned)baseInstance, _vsBufRaw, _vsOffsets, _vsHighest, _fsBufRaw,
+						     _fsOffsets, _fsHighest, _fsTexRaw, _fsHighestTexture, _fsSampRaw, _fsHighestSampler);
 	} else {
 		drawn = hakios_metal_cb_draw3(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
 					      (unsigned)primitive, (unsigned)start, (unsigned)count, (unsigned)instances, (unsigned)baseInstance,
-					      vs, _vsOffsets, _vsHighest, fs, _fsOffsets, _fsHighest, fsTex, _fsHighestTexture, fsSamp, _fsHighestSampler);
+					      _vsBufRaw, _vsOffsets, _vsHighest, _fsBufRaw, _fsOffsets, _fsHighest, _fsTexRaw, _fsHighestTexture, _fsSampRaw, _fsHighestSampler);
 	}
-	if (coreBegan != 0) hm_fps_core(hm_now() - coreBegan);
+	if (coreOut != NULL) *coreOut = hm_now() - coreBegan;
 	if (drawn == 0 && _pass.visibility_mode != 0) {
 		[_visibilityCounted addIndex:(NSUInteger)(_pass.visibility_offset / 8)];
 	}
 	if (drawn != 0) {
 		hm_print("refused: a draw of %s, primitive %lu, %lu vertices from %lu, %lu instance(s), load %u store %u, %u vertex and %u fragment "
-			 "buffer slots: %s\n", hakios_metal_program_name([_pipeline hakiosProgram]), (unsigned long)primitive, (unsigned long)count,
+			 "buffer slots: %s\n", hakios_metal_program_name(_pipeProgram), (unsigned long)primitive, (unsigned long)count,
 			 (unsigned long)start, (unsigned long)instances, _pass.load_action, _pass.store_action, _vsHighest, _fsHighest, hakios_metal_error());
 		hakios_metal_cb_refuse(cb, hakios_metal_error());
 		return;

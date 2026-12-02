@@ -102,7 +102,7 @@ static const char *opt_prefix = DEF_PREFIX;
 static uint32_t opt_speed = 115200;
 static uint8_t opt_bdaddr[6] = { 0x02, 0x5a, 0x50, 0x48, 0x52, 0x45 };  /* MSB first as printed */
 static int opt_have_addr, opt_fake, opt_verbose;
-static long opt_settle = 120;   /* -w: seconds of boot age before the bring-up */
+static long opt_settle = 25;    /* -w: seconds of boot age before the bring-up */
 static int log_fd = -1;
 
 void

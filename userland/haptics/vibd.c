@@ -188,15 +188,15 @@ main(void)
 			pause();
 		}
 	}
-	/* notifications reach jobs started early in the boot only later (arplay, fpd): wait until it is 2 min old */
+	/* wait briefly for early boot notifyd readiness before subscribing */
 	struct timeval bt;
 	size_t bl = sizeof bt;
 	int bm[2] = { CTL_KERN, KERN_BOOTTIME };
 	if (sysctl(bm, 2, &bt, &bl, NULL, 0) == 0) {
 		time_t age = time(NULL) - bt.tv_sec;
-		if (age >= 0 && age < 120) {
+		if (age >= 0 && age < 20) {
 			LOG("boot is %ld s old: waiting", (long)age);
-			sleep((unsigned)(120 - age));
+			sleep((unsigned)(20 - age));
 		}
 	}
 	q = dispatch_queue_create("com.sapphire.vibd", DISPATCH_QUEUE_SERIAL);

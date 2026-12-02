@@ -229,9 +229,9 @@ private:
         uint32_t queue;
         uint32_t fence;
     };
-    static constexpr size_t kMaxPoolEntries = 64;
-    static constexpr uint64_t kMaxPoolBoBytes = 8ull << 20;
-    static constexpr uint64_t kMaxPoolTotalBytes = 32ull << 20;
+    static constexpr size_t kMaxPoolEntries = 128;
+    static constexpr uint64_t kMaxPoolBoBytes = 24ull << 20;
+    static constexpr uint64_t kMaxPoolTotalBytes = 96ull << 20;
     static constexpr uint64_t kMaxAllowedPoolTotalBytes = 256ull << 20;
     static constexpr size_t kMaxAllowedPoolEntries = 512;
     static constexpr size_t kMaxTrackedQueues = 64;

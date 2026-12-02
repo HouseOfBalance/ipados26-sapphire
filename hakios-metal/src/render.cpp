@@ -2917,7 +2917,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     std::string why;
     // the null texture's slot is the front end's, not the application's: the queue's texture goes there, over anything
     // bound at that index (an application cannot know the index, so whatever it bound there was not meant for it)
-    Bindings vsWithNull, fsWithNull;
+    Bindings& vsWithNull = drawVsNull_;
+    Bindings& fsWithNull = drawFsNull_;
     const Bindings* vsb = &vsBindings;
     const Bindings* fsb = &fsBindings;
     std::shared_ptr<Texture> null;
@@ -3052,7 +3053,16 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
     }
     Piece passTable;
-    pm4::Stream head, body, headSys, bodySys;
+    pm4::Stream& head = drawHead_;
+    pm4::Stream& body = drawBody_;
+    pm4::Stream& headSys = drawHeadSys_;
+    pm4::Stream& bodySys = drawBodySys_;
+    head.clear();
+    body.clear();
+    if (dual) {
+        headSys.clear();
+        bodySys.clear();
+    }
     if (!joins) {
         if (!piece(render::kTableBytes, &passTable, &why)) {
             return fail(std::string("no memory for the pass's table: ") + why);
@@ -3076,25 +3086,32 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // fsInputs, fsOutputs: register writes and nothing else) is not encoded again for a draw whose program, blending,
     // sample count and options are the last draw's in this pass: deduplication dropped every word of it anyway, and
     // making the words was most of a draw's encoding (some 190 of its 350). Not after a packet that made the
-    // deduplication forget what the registers hold (staticKey emptied then).
-    std::vector<uint8_t> staticKey;
+    // deduplication forget what the registers hold (hasStaticKey cleared then).
+    DrawStaticKey staticKey;
     if (options.dedupRegs) {
-        const void* ptrs[5] = {program.vs.k.words, program.fs.k.words, pass.color0, pass.depth, pass.stencil};
-        const uint32_t sizes[7] = {program.vs.k.numWords, program.fs.k.numWords, program.samples,
-                                   pass.level, pass.slice, pass.depthLevel, pass.depthSlice};
-        auto add = [&](const void* p, size_t n) { staticKey.insert(staticKey.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n); };
-        add(ptrs, sizeof ptrs);
-        add(sizes, sizeof sizes);
+        std::memset(&staticKey, 0, sizeof staticKey);
+        staticKey.ptrs[0] = program.vs.k.words;
+        staticKey.ptrs[1] = program.fs.k.words;
+        staticKey.ptrs[2] = pass.color0;
+        staticKey.ptrs[3] = pass.depth;
+        staticKey.ptrs[4] = pass.stencil;
+        staticKey.sizes[0] = program.vs.k.numWords;
+        staticKey.sizes[1] = program.fs.k.numWords;
+        staticKey.sizes[2] = program.samples;
+        staticKey.sizes[3] = pass.level;
+        staticKey.sizes[4] = pass.slice;
+        staticKey.sizes[5] = pass.depthLevel;
+        staticKey.sizes[6] = pass.depthSlice;
         for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
             const ColorAttachment& a = pass.more[i];
-            add(&a.texture, sizeof a.texture);
-            add(&a.level, sizeof a.level);
-            add(&a.slice, sizeof a.slice);
+            staticKey.moreTex[i] = a.texture;
+            staticKey.moreLevel[i] = a.level;
+            staticKey.moreSlice[i] = a.slice;
         }
-        add(&program.blend, sizeof program.blend);
-        add(program.moreBlend, sizeof program.moreBlend);
-        add(&encodeOptions, sizeof encodeOptions);
-        if (joins && !open_->staticKey.empty() && open_->staticKey == staticKey) {
+        std::memcpy(&staticKey.blend, &program.blend, sizeof program.blend);
+        std::memcpy(staticKey.moreBlend, program.moreBlend, sizeof program.moreBlend);
+        std::memcpy(&staticKey.options, &encodeOptions, sizeof encodeOptions);
+        if (joins && open_->hasStaticKey && std::memcmp(&open_->staticKey, &staticKey, sizeof staticKey) == 0) {
             encodeOptions.zsNone = encodeOptions.mrt = encodeOptions.msaaOff = encodeOptions.renderCntl = encodeOptions.lrzOff = false;
             encodeOptions.vpc = encodeOptions.fsInputs = encodeOptions.fsOutputs = false;
         }
@@ -3145,7 +3162,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->table = passTable.gpuAddress();
         if (dual) {
             appendDeduped(open_->sysStream, headSys, open_->regs);
-            open_->headGmem = std::move(head);
+            open_->headGmem = head;
         } else if (options.dedupRegs) {
             appendDeduped(stream_, head, open_->regs);
         } else {
@@ -3205,7 +3222,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (options.dedupRegs && open_->options.dedupRegs) {
         bool forgot = appendDeduped(into, body, open_->gmem ? open_->bodyRegs : open_->regs);
         if (open_->dual) forgot = appendDeduped(open_->sysStream, bodySys, open_->regs) || forgot;
-        open_->staticKey = forgot ? std::vector<uint8_t>() : std::move(staticKey);
+        open_->hasStaticKey = !forgot;
+        if (!forgot) {
+            open_->staticKey = staticKey;
+        }
     } else {
         appendStream(into, body);
         if (open_->dual) appendStream(open_->sysStream, bodySys);

@@ -111,24 +111,33 @@ bool CommandBuffer::piece(uint64_t bytes, Piece* out, std::string* why) {
 }
 
 uint64_t CommandBuffer::programAddress(const Kernel& k, std::string* why) {
-    const uint32_t n = std::max<uint32_t>(k.numWords, 1);
     auto same = [&](const Uploaded& u) {
-        if (u.words.size() != k.numWords) return false;
+        if (u.numWords != k.numWords) return false;
+        size_t s = 0;
         for (uint32_t i = 0; i < k.numWords; i += 64) {
-            if (u.words[i] != k.words[i]) return false;
+            if (u.samples[s++] != k.words[i]) return false;
         }
-        return k.numWords == 0 || u.words.back() == k.words[k.numWords - 1];
+        return k.numWords == 0 || u.samples.back() == k.words[k.numWords - 1];
     };
     const auto [first, last] = uploaded_.equal_range(k.words);
     for (auto it = first; it != last; ++it) {
         if (same(it->second)) return it->second.gpuAddress;
     }
-    (void)n;
     std::shared_ptr<Buffer> b = queue_.programBuffer(k, why);
     if (b == nullptr) return 0;
     use(*b, false);
     keep(b);
-    uploaded_.emplace(k.words, Uploaded{std::vector<uint32_t>(k.words, k.words + k.numWords), b->gpuAddress()});
+    Uploaded up{k.numWords, {}, b->gpuAddress()};
+    if (k.numWords != 0) {
+        up.samples.reserve((k.numWords + 63) / 64 + 1);
+        for (uint32_t i = 0; i < k.numWords; i += 64) {
+            up.samples.push_back(k.words[i]);
+        }
+        if (((k.numWords - 1) & 63u) != 0) {
+            up.samples.push_back(k.words[k.numWords - 1]);
+        }
+    }
+    uploaded_.emplace(k.words, std::move(up));
     return b->gpuAddress();
 }
 
@@ -162,7 +171,7 @@ void CommandQueue::giveBuffer(std::shared_ptr<Buffer> b) {
     // (only one no one else holds, of a size takeBuffer makes: a piece's buffer kept elsewhere is still someone's)
     if (b == nullptr || b.use_count() != 1 || b->contents() == nullptr || b->length() != sizeClass(b->length())) return;
     std::lock_guard<std::mutex> g(poolLock_);
-    if (freeBytes_ + b->length() > (32ull << 20)) return;
+    if (freeBytes_ + b->length() > (64ull << 20)) return;
     freeBytes_ += b->length();
     freeBuffers_[b->length()].push_back(std::move(b));
 }
@@ -604,7 +613,7 @@ std::unique_ptr<Bo> CommandQueue::takeCommandBo(size_t bytes, int* error) {
             }
         }
     }
-    return gpu_.newBo(std::max(bytes, kCommandBo), kBoGpuReadOnly | kBoWriteCombined, error);
+    return gpu_.newBo(std::max(bytes, kCommandBo), kBoGpuReadOnly | kBoWriteCombined | kBoNoZero, error);
 }
 
 void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {

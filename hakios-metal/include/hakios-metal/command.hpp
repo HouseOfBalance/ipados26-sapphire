@@ -259,13 +259,24 @@ public:
     };
 
 private:
+    struct DrawStaticKey {
+        const void* ptrs[5];
+        uint32_t sizes[7];
+        const Texture* moreTex[kMaxColorOutputs - 1];
+        uint32_t moreLevel[kMaxColorOutputs - 1];
+        uint32_t moreSlice[kMaxColorOutputs - 1];
+        ColorBlend blend;
+        ColorBlend moreBlend[kMaxColorOutputs - 1];
+        render::Options options;
+    };
     // the pass draws are joining (render.cpp: draw), closed by its tail before anything else is recorded or it is submitted
     struct OpenPass {
         RenderPass pass;
         render::Options options;
         uint64_t table;   // the GPU address of the pass's table: a piece (below), kept by the command buffer
         RegShadow regs;   // what each register written in the pass holds (render.cpp: appendDeduped)
-        std::vector<uint8_t> staticKey;   // what decided the last draw's program-and-pass state (render.cpp: draw)
+        DrawStaticKey staticKey{};   // what decided the last draw's program-and-pass state (render.cpp: draw)
+        bool hasStaticKey = false;
         // A pass drawn in GMEM (gmemPlan and every draw gmemDrawOk) is recorded rather than streamed: its draws gather
         // in BODIES, deduplicated among themselves from nothing (BODY_REGS) since each tile replays them after the
         // tile's own register writes, and closePass puts them in the tiles.
@@ -310,12 +321,17 @@ private:
     // once a draw, was 7-10 us of a draw's 50 on the phone, and CoreAnimation's uber shader is 31 000 words. (The copy
     // compared is a CPU one: reading the piece back is uncached memory.)
     struct Uploaded {
-        std::vector<uint32_t> words;
+        uint32_t numWords;
+        std::vector<uint32_t> samples;   // every 64th word plus the last (64x smaller than copying 124 KB uber shaders)
         uint64_t gpuAddress;
     };
     // the GPU address of K's words in this buffer, uploading them when they are not there; 0 with *WHY when out of memory
     uint64_t programAddress(const Kernel& k, std::string* why);
     std::unordered_multimap<const uint32_t*, Uploaded> uploaded_;
+
+    // Reusable per-draw scratch storage on the single-threaded encoding path (avoids heap churn per draw)
+    pm4::Stream drawHead_, drawBody_, drawHeadSys_, drawBodySys_;
+    Bindings drawVsNull_, drawFsNull_;
 
     CommandQueue& queue_;
     std::atomic<Status> status_{kNotEnqueued};

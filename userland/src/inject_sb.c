@@ -3403,10 +3403,162 @@ hk_count_cc_icons(const char *path)
 	return total;
 }
 
+/* ---- Sapphire hardware rear flashlight / torch bridge (kern.sweet_torch) ------------------------ */
+
+static _Atomic long g_torch_level = 0;
+
+static bool
+hk_torch_supported(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		int v = 0;
+		size_t sz = sizeof(v);
+		cached = (sysctlbyname("kern.sweet_torch", &v, &sz, NULL, 0) == 0) ? 1 : 0;
+		if (cached) {
+			atomic_store_explicit(&g_torch_level, (long)v, memory_order_relaxed);
+		}
+	}
+	return cached != 0;
+}
+
+static void
+hk_torch_apply_level(long level)
+{
+	if (level < 0) {
+		level = 0;
+	} else if (level > 4) {
+		level = 4;
+	}
+	int req = (int)level;
+	long prev = atomic_exchange_explicit(&g_torch_level, level, memory_order_acq_rel);
+	if (hk_torch_supported()) {
+		int r = sysctlbyname("kern.sweet_torch", NULL, NULL, &req, sizeof(req));
+		if (level != prev || r != 0) {
+			say("hakios: torch: level %ld -> %ld (sysctl rc=%d)\n", prev, level, r);
+		}
+	}
+}
+
+static BOOL
+hk_return_yes(__unused id self, __unused SEL selector)
+{
+	return YES;
+}
+
+static float
+hk_avflash_level(__unused id self, __unused SEL selector)
+{
+	long lvl = atomic_load_explicit(&g_torch_level, memory_order_relaxed);
+	return (float)lvl / 4.0f;
+}
+
+static BOOL
+hk_avflash_set_level(__unused id self, __unused SEL selector, float level, id *out_err)
+{
+	if (out_err != NULL) {
+		*out_err = nil;
+	}
+	long lvl = 0;
+	if (level > 0.01f) {
+		lvl = (long)(level * 4.0f + 0.5f);
+		if (lvl < 1) {
+			lvl = 1;
+		} else if (lvl > 4) {
+			lvl = 4;
+		}
+	}
+	hk_torch_apply_level(lvl);
+	return YES;
+}
+
+static BOOL
+hk_avflash_power_on(__unused id self, __unused SEL selector, id *out_err)
+{
+	if (out_err != NULL) {
+		*out_err = nil;
+	}
+	long lvl = atomic_load_explicit(&g_torch_level, memory_order_relaxed);
+	hk_torch_apply_level(lvl > 0 ? lvl : 4);
+	return YES;
+}
+
+static void
+hk_avflash_power_off(__unused id self, __unused SEL selector)
+{
+	hk_torch_apply_level(0);
+}
+
+static void (*orig_sb_flash_set_level)(id self, SEL sel, unsigned long level);
+static void (*orig_sb_flash_on)(id self, SEL sel, id reason);
+static void (*orig_sb_flash_off)(id self, SEL sel, id reason);
+
+static void
+hk_sb_flash_set_level(id self, SEL sel, unsigned long level)
+{
+	hk_torch_apply_level((long)level);
+	if (orig_sb_flash_set_level != NULL) {
+		orig_sb_flash_set_level(self, sel, level);
+	}
+}
+
+static void
+hk_sb_flash_on(id self, SEL sel, id reason)
+{
+	long lvl = atomic_load_explicit(&g_torch_level, memory_order_relaxed);
+	hk_torch_apply_level(lvl > 0 ? lvl : 4);
+	if (orig_sb_flash_on != NULL) {
+		orig_sb_flash_on(self, sel, reason);
+	}
+}
+
+static void
+hk_sb_flash_off(id self, SEL sel, id reason)
+{
+	hk_torch_apply_level(0);
+	if (orig_sb_flash_off != NULL) {
+		orig_sb_flash_off(self, sel, reason);
+	}
+}
+
+static void
+hk_install_flashlight_hooks(const char *reason)
+{
+	static bool installed_av = false;
+	static bool installed_sb = false;
+
+	if (!hk_torch_supported()) {
+		return;
+	}
+	if (!installed_av && objc_getClass("AVFlashlight") != NULL) {
+		(void)replace_method_of_kind('+', "AVFlashlight", "hasFlashlight", 0, (IMP)hk_return_yes);
+		(void)replace_method("AVFlashlight", "isAvailable", 0, (IMP)hk_return_yes);
+		(void)replace_method("AVFlashlight", "isOverheated", 0, (IMP)hk_return_no);
+		(void)replace_method("AVFlashlight", "flashlightLevel", 0, (IMP)hk_avflash_level);
+		(void)replace_method("AVFlashlight", "setFlashlightLevel:withError:", 0, (IMP)hk_avflash_set_level);
+		(void)replace_method("AVFlashlight", "turnPowerOnWithError:", 0, (IMP)hk_avflash_power_on);
+		(void)replace_method("AVFlashlight", "turnPowerOff", 0, (IMP)hk_avflash_power_off);
+		installed_av = true;
+		say("hakios: torch (%s): hooked AVFlashlight -> kern.sweet_torch\n", reason);
+	}
+	if (!installed_sb && objc_getClass("SBUIFlashlightController") != NULL) {
+		(void)replace_method("SBUIFlashlightController", "isAvailable", 0, (IMP)hk_return_yes);
+		(void)replace_method("SBUIFlashlightController", "isOverheated", 0, (IMP)hk_return_no);
+		orig_sb_flash_set_level = (void (*)(id, SEL, unsigned long))replace_method(
+		    "SBUIFlashlightController", "setLevel:", 0, (IMP)hk_sb_flash_set_level);
+		orig_sb_flash_on = (void (*)(id, SEL, id))replace_method(
+		    "SBUIFlashlightController", "turnFlashlightOnForReason:", 0, (IMP)hk_sb_flash_on);
+		orig_sb_flash_off = (void (*)(id, SEL, id))replace_method(
+		    "SBUIFlashlightController", "turnFlashlightOffForReason:", 0, (IMP)hk_sb_flash_off);
+		installed_sb = true;
+		say("hakios: torch (%s): hooked SBUIFlashlightController -> kern.sweet_torch\n", reason);
+	}
+}
+
 /* All 53 bundles under /System/Library/ControlCenter/Bundles/ declare UIRequiredDeviceCapabilities = ["arm64e"].
  * On ARMv8.0 Sapphire (no PAC hardware), MobileGestalt answers NO for "arm64e", causing CCSModuleRepository to
  * reject all 53 modules (loadable=0) and ControlCenterUI to render an empty grey screen with iconLists=[[]].
- * Strip only "arm64e" from CCSModuleMetadata capability sets while preserving real hardware capability checks. */
+ * Strip "arm64e" (and "camera-flash" when kern.sweet_torch is active) from CCSModuleMetadata capability sets. */
 static IMP orig_ccs_req_caps_for_info = NULL;
 static IMP orig_ccs_req_caps = NULL;
 static unsigned g_cc_arm64e_stripped = 0;
@@ -3419,21 +3571,30 @@ hk_strip_arm64e_cap(id set)
 	}
 	Class nsstr_cls = objc_getClass("NSString");
 	id arm64e = nsstr_cls != NULL ? SEND1(id, nsstr_cls, "stringWithUTF8String:", const char *, "arm64e") : NULL;
-	if (arm64e == NULL || !SEND1(BOOL, set, "containsObject:", id, arm64e)) {
+	id flash = (nsstr_cls != NULL && hk_torch_supported()) ?
+	    SEND1(id, nsstr_cls, "stringWithUTF8String:", const char *, "camera-flash") : NULL;
+	BOOL has_arm64e = arm64e != NULL && SEND1(BOOL, set, "containsObject:", id, arm64e);
+	BOOL has_flash = flash != NULL && SEND1(BOOL, set, "containsObject:", id, flash);
+	if (!has_arm64e && !has_flash) {
 		return set;
 	}
 	id mut = RESPONDS(set, "mutableCopy") ? SEND(id, set, "mutableCopy") : NULL;
 	if (mut == NULL) {
 		return set;
 	}
-	SEND1(void, mut, "removeObject:", id, arm64e);
+	if (has_arm64e) {
+		SEND1(void, mut, "removeObject:", id, arm64e);
+	}
+	if (has_flash) {
+		SEND1(void, mut, "removeObject:", id, flash);
+	}
 	id clean = RESPONDS(mut, "copy") ? SEND(id, mut, "copy") : NULL;
 	SEND(void, mut, "release");
 	if (clean != NULL) {
 		SEND(id, clean, "autorelease");
 	}
 	if (++g_cc_arm64e_stripped == 1 || g_cc_arm64e_stripped == 53) {
-		say("hakios: cc-fix: stripped arm64e from CCSModuleMetadata capabilities (%u times so far)\n",
+		say("hakios: cc-fix: stripped arm64e/torch caps from CCSModuleMetadata (%u times so far)\n",
 		    g_cc_arm64e_stripped);
 	}
 	return clean != NULL ? clean : set;
@@ -3635,6 +3796,16 @@ hakios_runtime_once_fn(void)
 	notify_register_dispatch("com.hakios.switcher", &switcher_tok, dispatch_get_main_queue(), ^(__unused int t) {
 		switcher();
 	});
+	if (hk_torch_supported()) {
+		static int torch_toggle_tok = 0, torch_off_tok = 0;
+		notify_register_dispatch("com.sapphire.torch.toggle", &torch_toggle_tok, dispatch_get_main_queue(), ^(__unused int t) {
+			long cur = atomic_load_explicit(&g_torch_level, memory_order_relaxed);
+			hk_torch_apply_level(cur > 0 ? 0 : 4);
+		});
+		notify_register_dispatch("com.sapphire.torch.off", &torch_off_tok, dispatch_get_main_queue(), ^(__unused int t) {
+			hk_torch_apply_level(0);
+		});
+	}
 
 	/*
 	 * Belt-and-suspenders unlock. The user can always swipe up to open the home screen -- that
@@ -3820,6 +3991,7 @@ hakios_try_install_hooks(const char *reason, bool force_timeout)
 				g_hooked_cc_services = true;
 			}
 		}
+		hk_install_flashlight_hooks(reason);
 		all_groups = g_hooked_quartzcore && g_hooked_uikit && g_hooked_springboard &&
 		    g_hooked_splashboard && g_hooked_coversheet && g_hooked_cc_services;
 	}
