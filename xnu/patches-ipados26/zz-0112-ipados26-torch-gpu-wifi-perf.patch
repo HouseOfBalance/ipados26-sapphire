@@ -1,0 +1,300 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -118,6 +118,7 @@ bsd/dev/sweet_cpufreq.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_vibrate.c			standard
++bsd/dev/sweet_torch.c			standard
+ bsd/dev/sweet_cam.c			standard
+ bsd/dev/sweet_bt.c			standard
+ bsd/dev/sweet_audio_ctl.c		standard
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -168,7 +168,8 @@
+ 	/* 0263: + SID 3 0x5300-0x53ff, the PM7250B LDO vibrator (sweet_vibrate.c) */
+ 	if (!(sid == 0 && peripheral == 0x08) && !(sid == 2 && peripheral >= 0x10 && peripheral <= 0x16) &&
+ 	    !(sid == 3 && peripheral == 0x53) &&
+-	    !(sid == 0 && peripheral == 0xC1) && !(sid == 2 && peripheral == 0xC2)) {   /* 0270: camera AVDD/DVDD GPIOs */
++	    !(sid == 0 && peripheral == 0xC1) && !(sid == 2 && peripheral == 0xC2) &&   /* 0270: camera AVDD/DVDD GPIOs */
++	    !(sid == 0 && peripheral == 0xC7)) {                                        /* sapphire: PM6125 GPIO8 rear torch flash_en */
+ 		return -1;
+ 	}
+ 	if (!sp_ready && sweet_spmi_init() != 0) {
+diff --git a/bsd/dev/sweet_torch.c b/bsd/dev/sweet_torch.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_torch.c
+@@ -0,0 +1,192 @@
++/*
++ * sapphire: hardware rear LED flashlight / torch driver (qcom,leds-back-gpio-flash).
++ *
++ * Verified from Redmi Note 13 4G (sapphire / SM6225Pro) DeviceTree (/soc/flashlight):
++ *   - qcom,flash-en  = <&pm6125_gpios 8 0> : PM6125 (SPMI SID 0) GPIO 8 (0xC700),
++ *       power-source=1 (VIN1), drive-strength=2 (medium CMOS), output-high when ON, output-low when OFF.
++ *   - qcom,flash-now = <&tlmm 93 0>        : SM6225 TLMM WEST tile (0x00500000 + 93 * 0x1000 = 0x0055D000),
++ *       kept LOW (0) for continuous torch mode (qcom,torch-seq-val = <1, 0>; strobe <1, 1> never driven here).
++ *
++ * Exports:
++ *   - kern.sweet_torch (RW int 0..4): 0 = off, 1..4 = torch ON (levels 1..4 map to torch ON so Control Center
++ *     brightness steps stay in sync; 5-minute automatic safety shutoff timer prevents accidental overheating).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <sys/errno.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/thread_call.h>
++#include <libkern/OSAtomic.h>
++#include <machine/machine_routines.h>
++#include "sweet_spmi.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++int sweet_spmi_read_any(unsigned sid, unsigned addr, uint8_t *out);
++void sweet_torch_off(void);
++
++#define TORCH_EN_SID            0u
++#define TORCH_EN_BASE           0xC700u         /* PM6125 GPIO8 = 0xC000 + (8 - 1) * 0x100 */
++#define TORCH_NOW_PA            0x0055D000u     /* SM6225 TLMM WEST (0x00500000) + GPIO93 * 0x1000 */
++#define TORCH_MAX_LEVEL         4
++#define TORCH_TIMEOUT_SEC       300u            /* 5-minute automatic safety auto-off */
++
++static LCK_GRP_DECLARE(sweet_torch_grp, "sweet_torch");
++static LCK_MTX_DECLARE(sweet_torch_mtx, &sweet_torch_grp);
++static vm_offset_t torch_now_va;
++static thread_call_t torch_timer;
++static uint64_t torch_gen;
++static int torch_level;
++static bool torch_hw_verified;
++static bool torch_logged;
++
++static bool
++torch_tlmm_now_low(bool pull_down)
++{
++	if (torch_now_va == 0) {
++		torch_now_va = ml_io_map(TORCH_NOW_PA, 0x1000);
++	}
++	if (torch_now_va == 0) {
++		printf("SWEET TORCH: TLMM GPIO93 mapping failed\n");
++		return false;
++	}
++	volatile uint32_t *g = (volatile uint32_t *)torch_now_va;
++	uint32_t ctl = g[0];
++	uint32_t pull = pull_down ? 1u : 0u;
++	/* func=0 (GPIO), drive=0 (2 mA), OE=1 (bit 9), preserve eGPIO enable (bit 12 if bit 11 set) */
++	uint32_t nv = pull | (1u << 9) | ((ctl & (1u << 11)) ? (1u << 12) : 0u);
++	g[1] = 0u;      /* output LOW: torch mode (flash_now = 0), never high-current strobe */
++	__asm__ volatile("dsb sy" ::: "memory");
++	g[0] = nv;
++	__asm__ volatile("dsb sy" ::: "memory");
++	return true;
++}
++
++static int
++torch_pmic_en_set(bool on)
++{
++	if (sweet_spmi_init() != 0) {
++		return -1;
++	}
++	if (!torch_hw_verified) {
++		uint8_t type = 0, sub = 0;
++		if (sweet_spmi_read_any(TORCH_EN_SID, TORCH_EN_BASE + 0x04u, &type) != 0 ||
++		    sweet_spmi_read_any(TORCH_EN_SID, TORCH_EN_BASE + 0x05u, &sub) != 0 ||
++		    type != 0x10u || sub < 0x10u || sub > 0x13u) {
++			printf("SWEET TORCH: PM6125 GPIO8 (0xC700) unexpected type=%#x sub=%#x\n", type, sub);
++			return -2;
++		}
++		torch_hw_verified = true;
++	}
++	int r = sweet_spmi_write(TORCH_EN_SID, TORCH_EN_BASE + 0x41u, 0x01u);             /* DIG_VIN_CTL: VIN1 */
++	r = r ? r : sweet_spmi_write(TORCH_EN_SID, TORCH_EN_BASE + 0x42u, on ? 0x00u : 0x05u); /* pull-up / no-pull */
++	r = r ? r : sweet_spmi_write(TORCH_EN_SID, TORCH_EN_BASE + 0x45u, 0x02u);         /* CMOS medium drive (2) */
++	r = r ? r : sweet_spmi_write(TORCH_EN_SID, TORCH_EN_BASE + 0x40u, 0x01u);         /* MODE_CTL: output */
++	r = r ? r : sweet_spmi_write(TORCH_EN_SID, TORCH_EN_BASE + 0x44u, on ? 0x80u : 0x00u); /* high / low */
++	r = r ? r : sweet_spmi_write(TORCH_EN_SID, TORCH_EN_BASE + 0x46u, 0x80u);         /* EN_CTL: enabled */
++	if (r == 0 && on && !torch_logged) {
++		uint8_t src = 0, en = 0, st = 0;
++		(void)sweet_spmi_read_any(TORCH_EN_SID, TORCH_EN_BASE + 0x44u, &src);
++		(void)sweet_spmi_read_any(TORCH_EN_SID, TORCH_EN_BASE + 0x46u, &en);
++		(void)sweet_spmi_read_any(TORCH_EN_SID, TORCH_EN_BASE + 0x08u, &st);
++		printf("SWEET TORCH: rear LED enabled (PM6125 GPIO8 src=%#x en=%#x st=%#x, TLMM GPIO93=0)\n",
++		    src, en, st);
++		torch_logged = true;
++	}
++	return r;
++}
++
++/* Apply hardware torch state; sweet_torch_mtx held. */
++static int
++torch_apply_locked(int level)
++{
++	int r;
++	if (level > 0) {
++		/* Guarantee flash_now=0 BEFORE asserting flash_en=1 (torch-seq-val = <1, 0>) */
++		if (!torch_tlmm_now_low(false)) {
++			return EIO;
++		}
++		r = torch_pmic_en_set(true);
++		if (r != 0) {
++			printf("SWEET TORCH: enable failed (%d)\n", r);
++			return EIO;
++		}
++	} else {
++		/* Deassert flash_en=0 first, then suspend TLMM GPIO93 with pull-down low */
++		r = torch_pmic_en_set(false);
++		(void)torch_tlmm_now_low(true);
++		if (r != 0) {
++			printf("SWEET TORCH: disable failed (%d)\n", r);
++			return EIO;
++		}
++	}
++	torch_level = level;
++	return 0;
++}
++
++static void
++torch_timeout_fire(thread_call_param_t p0 __unused, thread_call_param_t p1)
++{
++	lck_mtx_lock(&sweet_torch_mtx);
++	if ((uint64_t)(uintptr_t)p1 == torch_gen && torch_level > 0) {
++		printf("SWEET TORCH: auto-off after %u s safety timeout\n", TORCH_TIMEOUT_SEC);
++		(void)torch_apply_locked(0);
++	}
++	lck_mtx_unlock(&sweet_torch_mtx);
++}
++
++static int
++torch_set_level(int level)
++{
++	if (level < 0) {
++		level = 0;
++	} else if (level > TORCH_MAX_LEVEL) {
++		level = TORCH_MAX_LEVEL;
++	}
++	if (torch_timer == NULL) {
++		thread_call_t c = thread_call_allocate(torch_timeout_fire, NULL);
++		if (c == NULL) {
++			return ENOMEM;
++		}
++		if (!OSCompareAndSwapPtr(NULL, c, (void * volatile *)&torch_timer)) {
++			thread_call_free(c);
++		}
++	}
++	lck_mtx_lock(&sweet_torch_mtx);
++	torch_gen++;
++	(void)thread_call_cancel(torch_timer);
++	int err = torch_apply_locked(level);
++	if (err == 0 && level > 0) {
++		uint64_t deadline = 0;
++		clock_interval_to_deadline(TORCH_TIMEOUT_SEC, NSEC_PER_SEC, &deadline);
++		thread_call_enter1_delayed(torch_timer, (thread_call_param_t)(uintptr_t)torch_gen, deadline);
++	}
++	lck_mtx_unlock(&sweet_torch_mtx);
++	return err;
++}
++
++void
++sweet_torch_off(void)
++{
++	if (torch_level > 0) {
++		(void)torch_set_level(0);
++	}
++}
++
++static int
++sysctl_sweet_torch SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int val = torch_level;
++	int err = sysctl_io_number(req, val, sizeof(val), &val, NULL);
++	if (err != 0 || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	return torch_set_level(val);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_torch, "I", "sapphire rear LED torch: 0 off, 1..4 on (300 s auto-off)");
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -167,6 +167,10 @@
+ 		}
+ 	}
+ 	if (dom->cur_row == target) {
++		if (log_change) {
++			printf("SWEET CPUFREQ: %s at perf state %u (%u MHz)\n",
++			    dom->name, target, dom->lut_khz[target] / 1000u);
++		}
+ 		return 0;
+ 	}
+ 	uint32_t old = *(volatile uint32_t *)(b + CPUFREQ_PERF_STATE);
+diff --git a/bsd/dev/sapphire_apple80211.c b/bsd/dev/sapphire_apple80211.c
+--- a/bsd/dev/sapphire_apple80211.c
++++ b/bsd/dev/sapphire_apple80211.c
+@@ -330,6 +330,11 @@
+ 
+ 		return give(request, name, sizeof(name));
+ 	}
++	case 51: {                              /* APPLE80211_IOC_COUNTRY_CODE: 3-byte NUL-terminated ISO country code */
++		static const char cc[3] = { 'U', 'S', '\0' };
++
++		return give(request, cc, sizeof(cc));
++	}
+ 	case 12: {
+ 		/*
+ 		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 13 bytes are the
+@@ -909,10 +914,10 @@
+ } kinds[96];
+ static unsigned kind_count;
+ 
+-static void
++static unsigned
+ note(const struct apple80211req *request, bool is_set, int error)
+ {
+-	unsigned i;
++	unsigned i, times = 1;
+ 
+ 	lck_mtx_lock(&apple80211_lock);
+ 	for (i = 0; i < kind_count && !(kinds[i].type == request->req_type && kinds[i].set == is_set); i++) {
+@@ -924,8 +929,10 @@
+ 		kinds[i].times++;
+ 		kinds[i].answered += error == 0;
+ 		kinds[i].last_error = error != 0 ? error : kinds[i].last_error;
++		times = kinds[i].times;
+ 	}
+ 	lck_mtx_unlock(&apple80211_lock);
++	return times;
+ }
+ 
+ void
+@@ -961,9 +968,9 @@
+ 	}
+ 	proc_selfname(who, sizeof(who));
+ 	error = is_set ? set(request, what, sizeof(what)) : get(request);
+-	note(request, is_set, error);
+-	/* (a request that is repeated for ever is said a few hundred times) */
+-	if (said < 800) {
++	unsigned seen_kind = note(request, is_set, error);
++	/* Rate-limit repeated unsupported iPadOS 26 ioctls (e.g. sets 483) to 3 lines per kind */
++	if (said < 800 && !(error == EOPNOTSUPP && seen_kind > 3)) {
+ 		said++;
+ 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
+ 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
+diff --git a/iokit/Kernel/arm/SapphireGpu.cpp b/iokit/Kernel/arm/SapphireGpu.cpp
+--- a/iokit/Kernel/arm/SapphireGpu.cpp
++++ b/iokit/Kernel/arm/SapphireGpu.cpp
+@@ -3672,7 +3672,8 @@
+ 		return false;
+ 	}
+ 	for (uint64_t p = 0; p < n; p++) {
+-		uint64_t pa = b->md->getPhysicalSegment(p << 12, &seg, kIOMemoryMapperNone);
++		uint64_t pa = b->pooled ? (b->pa + (p << 12)) :
++		    b->md->getPhysicalSegment(p << 12, &seg, kIOMemoryMapperNone);
+ 		if (pa == 0 || !map_page_4k(b->va + (p << 12), pa & ~0xFFFull)) {
+ 			LOG("msm: %s: cannot map page %llu of %llu (pa %llx; %u + %u page tables used)", fName, p, n, pa, pt_used,
+ 			    pt2_used);
